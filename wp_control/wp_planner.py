@@ -8,6 +8,8 @@ Per quarter it decides on/off and the heat Q (kW) on top of house_model:
   * Q between q_min (higher in the cold, house_model.q_min_at) and q_max while on; a start costs START_COST (efficiency lost on short runs)
   * after every stop the P60 refuses to restart for ~60 min (measured 2026-11-03): modelled as a hard
     minimum off-time, including a lockout still running at the start of the plan
+  * below ~3.6 °C the P60 defrosts; the expected heat that costs (defrost_loss_kw, by outside temperature
+    and humidity) is subtracted from what reaches the house in every quarter it runs (2026-11-25)
   * comfort: room >= WP_COMFORT_MIN band + MARGIN, soft with a high penalty so the plan stays feasible;
     upward band steps are ramps (comfort_floors) and the floor is briefly lowered after a defrost
     (defrost_relax), so neither forces heat into the last quarters before a deadline
@@ -32,7 +34,10 @@ import house_model as hm  # noqa: E402
 
 DT = 0.25                    # h per slot
 SUB = 3                      # 5-min sub-steps per slot for the house dynamics
-MARGIN = 0.2                 # K above the comfort minimum: the model's p90 error at 12 h is ~0.24 K
+# K above the comfort minimum. 0.2 was the model's p90 error at 12 h (~0.24 K); part of that error turned
+# out to be defrosts the plan did not know about (2026-11-25, now DEFROST_* below), so WP_PLAN_MARGIN can
+# be set lower to see whether the model holds the floor without it.
+MARGIN = float(os.environ.get("WP_PLAN_MARGIN", "0.2"))
 START_COST = 0.10            # EUR per start
 # EUR per kW that Q changes from one quarter to the next (WP_DQ_PENALTY, 0 = off). The electricity cost is
 # a set of tangent lines, so the cheapest Q sits on their 0.5 kW kinks and hops between them from quarter
@@ -74,6 +79,28 @@ COMFORT_RAMP_MAX_MIN = float(os.environ.get("WP_COMFORT_RAMP_MAX_MIN", "120"))
 # back by COMFORT_STEP_K per quarter), so the heat a defrost missed (~1-1.5 kWh, ~0.1 K room) is made up in
 # the cheapest hours instead of right away at full power. Not cumulative: repeated defrosts only extend
 # the window, the floor is never more than DEFROST_RELAX_K lower. 0 = off.
+# Expected defrost loss (2026-11-25). The plan assumed every planned kW reached the house; below ~4 °C
+# the house got only 88-91 % of it (11-22..11-24), the rest went into defrosts: each one takes ~1.7 kWh
+# of heat (the reverse cycle pulls heat back out of the water, plus the minutes without output). The
+# frequency was fitted on 11-15..11-25 (28 defrosts, 225 running hours) against the P60's OWN outside
+# sensor -- it decides on that, not on ours (Poisson fit: nll 115 vs 128 on sensor 5) -- and the
+# humidity of outdoor sensor 5:
+#     defrosts per running hour = RATE * max(0, T0 - T) * (1 + RH_COEF * (RH - RH_REF) / 10)
+# RATE 0.111, T0 3.6 °C: one every ~2.5 h at 0 °C, ~1.6 h at -2 °C, none above ~3.6 °C. The humidity
+# term (+26 % per +10 % RH) is the fitted value but not yet significant on 28 defrosts; refit once
+# wp_shadow_outside_rh_pct has a winter behind it. While running, the P60 sensor reads like sensor 5
+# (mean -0.05 K), so the planner applies this to its (bias-corrected) forecast. The planner subtracts
+# rate * DEFROST_KWH as kW from the heat that reaches the house in every quarter it runs; electricity
+# stays on the full Q. The exact moment is not predictable enough to plan on (a frost accumulator hit
+# the next defrost within 60 min in ~45 % of cases), so the loss is spread as an expectation; the
+# accumulator is only logged (frost_eta) so its quality can be measured. DEFROST_KWH 0 = off.
+DEFROST_RATE = float(os.environ.get("WP_DEFROST_RATE", "0.111"))
+DEFROST_T0 = float(os.environ.get("WP_DEFROST_T0", "3.6"))
+DEFROST_RH_COEF = float(os.environ.get("WP_DEFROST_RH_COEF", "0.26"))
+DEFROST_RH_REF = float(os.environ.get("WP_DEFROST_RH_REF", "85"))
+DEFROST_KWH = float(os.environ.get("WP_DEFROST_KWH", "1.7"))
+DEFROST_RH_HOURS = float(os.environ.get("WP_DEFROST_RH_HOURS", "6"))   # measured RH used this far ahead, then RH_REF
+DEFROST_MIN_GAP_MIN = 100    # shortest gap between two defrosts seen (11-15..11-25: min 100, median 185 min)
 DEFROST_RELAX_K = float(os.environ.get("WP_DEFROST_RELAX_K", "0.2"))
 DEFROST_RELAX_H = float(os.environ.get("WP_DEFROST_RELAX_H", "4"))
 # The comfort bands move with the outside temperature: floor + SLOPE * (TREF - outside), clamped to
@@ -220,6 +247,42 @@ def defrost_relax(t, defrost_end, k=None, hold_h=None, rate=None):
     return max(0.0, k - rate * over_h) if rate > 0 else 0.0
 
 
+def defrost_rate(t_out, rh=None):
+    """PURE: expected defrosts per running hour at outside temperature t_out (P60 sensor, or the
+    forecast) and relative humidity rh (%, None = DEFROST_RH_REF). The humidity factor is kept in
+    [0.5, 1.5] so one odd reading cannot swing the plan."""
+    if t_out is None:
+        return 0.0
+    base = DEFROST_RATE * max(0.0, DEFROST_T0 - t_out)
+    if base <= 0:
+        return 0.0
+    f = 1.0 if rh is None else min(1.5, max(0.5, 1 + DEFROST_RH_COEF * (rh - DEFROST_RH_REF) / 10))
+    return base * f
+
+
+def defrost_loss_kw(t_out, rh=None):
+    """PURE: expected heat (kW) lost to defrosts while running = rate * DEFROST_KWH."""
+    return round(defrost_rate(t_out, rh) * DEFROST_KWH, 3)
+
+
+def frost_eta(rows, now, rh=None, last_end=None):
+    """PURE: frost accumulator -> (ice 0..1+, rate per running hour now, estimated next defrost or None).
+
+    rows: (ts, running, t_out) 5-min rows since the last defrost ended (oldest first), t_out the P60's
+    own sensor where available. Ice = sum of defrost_rate over the running rows; the next defrost is
+    expected when it reaches 1, at the current rate, never sooner than DEFROST_MIN_GAP_MIN after
+    last_end. Only for logging and evaluation: its timing is not good enough to plan on (see DEFROST_*)."""
+    ice = sum(defrost_rate(t, rh) * 5 / 60 for _, run, t in rows if run and t is not None)
+    t_now = next((t for _, _, t in reversed(rows) if t is not None), None)
+    rate = defrost_rate(t_now, rh)
+    if rate <= 0:
+        return round(ice, 3), 0.0, None
+    eta = now + timedelta(hours=max(0.0, 1.0 - ice) / rate)
+    if last_end is not None:
+        eta = max(eta, last_end + timedelta(minutes=DEFROST_MIN_GAP_MIN))
+    return round(ice, 3), round(rate, 3), eta
+
+
 def defrost_from_rows(rows, gap=DEFROST_GAP_K, min_rows=DEFROST_MIN_ROWS):
     """PURE: the most recent defrost in energy rows (ts, flame, ot_flow, ot_return, flow_cmd), oldest
     first -> {"start", "end", "flow_before", "water_end"} or None.
@@ -266,6 +329,25 @@ def read_defrost(db, now, hours=None):
     return defrost_from_rows(rows)
 
 
+def read_frost(db, now, rh=None, hours=12):
+    """Frost accumulator from the last `hours` of energy rows: the last defrost (OTThing, as read_defrost)
+    and frost_eta over the rows after it. P60 outside sensor, sensor 5 where the cloud feed has none.
+    -> {"ice", "rate", "eta", "last_end"}."""
+    conn = _db(db)
+    cur = conn.cursor()
+    cur.execute("""SELECT ts, honeywell_ot_boiler_flame, honeywell_ot_boiler_flow_t_c,
+                          honeywell_ot_boiler_return_t_c, wp_shadow_flow_target_c,
+                          COALESCE(sparrow_outside_temp_c, wp_shadow_outside_c)
+                   FROM energy WHERE ts >= %s AND ts <= %s ORDER BY ts""", (now - timedelta(hours=hours), now))
+    rows = cur.fetchall()
+    conn.close()
+    last = defrost_from_rows([r[:5] for r in rows])
+    end = last["end"] if last else None
+    acc = [(r[0], bool(r[1]), None if r[5] is None else float(r[5])) for r in rows if end is None or r[0] > end]
+    ice, rate, eta = frost_eta(acc, now, rh, end)
+    return {"ice": ice, "rate": rate, "eta": eta, "last_end": end}
+
+
 # ---------------------------------------------------------------- model matrices
 def discrete_house(p):
     """x_{k+1} = A x_k + bq*Q_k + br*r_k + bo*To_k for x=[Tr,Tm] over one slot (SUB Euler sub-steps).
@@ -303,7 +385,8 @@ def lockout_slots(min_off_min, on0, off_minutes):
 
 def plan(params, tr0, tm0, inputs, on0=False, off_minutes=999.0, comfort=None, force_off=(), dq_penalty=None):
     """inputs: dict of lists per slot -> price, t_out, pv_kw, hour, tmin (None = no bound), and
-    optionally qmax (a lower heat cap than q_max for that slot, None = q_max).
+    optionally qmax (a lower heat cap than q_max for that slot, None = q_max) and defrost_kw (expected
+    defrost loss while running, kW; missing = none).
     force_off: slot indices that must stay off (what-if analysis, or a manual "not now").
     dq_penalty: EUR per kW of change in Q from quarter to quarter (None = DQ_PENALTY). With
     inputs["q_prev"] (the heat the previous cycle planned) the first quarter is charged against that too.
@@ -378,11 +461,13 @@ def plan(params, tr0, tm0, inputs, on0=False, off_minutes=999.0, comfort=None, f
                 prev = [(idx(k - 1, iON), 1)] if k > 0 else []
                 const = (1.0 if on0 else 0.0) if k == 0 else 0.0
                 con(prev + [(idx(k, iON), -1), (idx(k + j, iON), 1)], -np.inf, 1 - const)
-        # dynamics: x_{k+1} = A x_k + bq Q + br r + bo To
+        # dynamics: x_{k+1} = A x_k + bq (Q - defrost*on) + br r + bo To -- the expected defrost loss
+        # (defrost_loss_kw) only while running; electricity above stays on the full Q
         r = p["g"] * inputs["pv_kw"][k] + hm.gains(p, inputs["hour"][k])
         exo = br * r + bo * to
+        dfk = (inputs.get("defrost_kw") or [0.0] * N)[k] or 0.0
         for row in (0, 1):
-            coefs = [(tr_i(k + 1) + row, 1.0), (idx(k, iQ), -bq[row])]
+            coefs = [(tr_i(k + 1) + row, 1.0), (idx(k, iQ), -bq[row]), (idx(k, iON), bq[row] * dfk)]
             rhs = exo[row]
             if k == 0:
                 rhs += A[row, 0] * tr0 + A[row, 1] * tm0
@@ -507,13 +592,16 @@ def backtest(day, horizon_h=36, quiet=False, realistic=False, out_json=None):
                    comfort_floors(bands, [r["t"] for r in seg]),
                    comfort_outside_adj(inp["t_out"], [r["t_out"] for r in hist[max(0, i0 + k - BIAS_HOURS * 4): i0 + k]]))]})
         inp["q_prev"] = log[-1]["Q"] if log else hist[i0 - 1]["q"]
+        inp["defrost_kw"] = [defrost_loss_kw(t) for t in inp["t_out"]]
         res = plan(params, tr, tm, inp, on0=on, off_minutes=off_min)
         if "on" not in res:
             print("solver failed at", seg[0]["t"], res.get("message")); return
         q0, on0 = res["Q"][0], bool(res["on"][0])
-        # advance the "real" house with the model (5-min sub-steps), same as the plan
+        # advance the "real" house with the model (5-min sub-steps), same as the plan: the heat that
+        # reaches it is Q minus the expected defrost loss (the measured q of "actual" includes defrosts)
+        q_net = q0 - (defrost_loss_kw(seg[0]["t_out"]) if on0 else 0.0)
         for s in range(SUB):
-            tr, tm = hm.step(p, tr, tm, seg[0]["t_out"], q0, seg[0]["pv"], inp["hour"][0] + s * DT / SUB, DT / SUB)
+            tr, tm = hm.step(p, tr, tm, seg[0]["t_out"], q_net, seg[0]["pv"], inp["hour"][0] + s * DT / SUB, DT / SUB)
         off_min = 0.0 if (on and not on0) else (off_min + 15 if not on0 else 999.0)
         on = on0
         log.append({"t": seg[0]["t"], "on": on0, "Q": q0, "elec": res["elec"][0], "price": seg[0]["price"],
@@ -633,7 +721,8 @@ def read_run_state(db, now):
     return run_state_from_rows(rows, now)
 
 
-def build_live_inputs(rows, now, bands, recent, bump=None, lower=None, defrost_end=None, house=None):
+def build_live_inputs(rows, now, bands, recent, bump=None, lower=None, defrost_end=None, house=None, rh=None,
+                      params=None, flow_cap=None):
     """PURE: planner inputs from per-quarter rows starting at the current quarter.
 
     rows:   [{"t", "price", "t_out_fc", "pv_fc"}...]; a missing price takes the same quarter a day
@@ -645,6 +734,11 @@ def build_live_inputs(rows, now, bands, recent, bump=None, lower=None, defrost_e
     defrost_end: end of the last defrost -> the floor is lowered by defrost_relax (not during a bump:
             that is an explicit request)
     house:  the house model parameters, for the frost lift of the heat cap (heat_cap); None = no lift
+    params / flow_cap: the full model parameters and the flow-cap settings (lo, headroom, hi) -> each
+            quarter's cap is also held to what the P60 and the radiators can physically deliver
+            (physical_cap); params None = policy cap only (the behaviour before 11-27)
+    rh:     outdoor relative humidity now (%) -> defrost_kw uses it for the first DEFROST_RH_HOURS, then
+            DEFROST_RH_REF (there is no humidity forecast); None = DEFROST_RH_REF throughout
     The floor itself comes from comfort_floors: upward band steps are ramps. qmax per quarter = heat_cap."""
     by_t = {r["t"]: r for r in rows}
     price, fc = [], []
@@ -674,9 +768,36 @@ def build_live_inputs(rows, now, bands, recent, bump=None, lower=None, defrost_e
         if in_bump:
             tm = max(tm or 0.0, bump[1] - MARGIN)     # the bump temperature itself, margin included
         tmin.append(tm)
-        qmax.append(heat_cap(house, tm, to, (bump[2] if len(bump) > 2 else None) if in_bump else None))
+        cap = heat_cap(house, tm, to, (bump[2] if len(bump) > 2 else None) if in_bump else None)
+        if params is not None:
+            cap = min(cap, physical_cap(params, tm, to, flow_cap))
+        qmax.append(cap)
+    near = lambda t: rh if (rh is not None and (t - now).total_seconds() / 3600 < DEFROST_RH_HOURS) else None
+    defrost_kw = [defrost_loss_kw(to, near(r["t"])) for r, to in zip(rows, t_out)]
     return {"price": price, "t_out": t_out, "pv_kw": [r.get("pv_fc") or 0.0 for r in rows],
-            "hour": [r["t"].hour + r["t"].minute / 60 for r in rows], "tmin": tmin, "qmax": qmax}
+            "hour": [r["t"].hour + r["t"].minute / 60 for r in rows], "tmin": tmin, "qmax": qmax,
+            "defrost_kw": defrost_kw}
+
+
+def physical_cap(params, floor, t_out, flow_cap=None):
+    """PURE: the heat (kW) the installation can physically deliver in one quarter (2026-11-27): the
+    lower of the P60 at full speed (house_model.q_max_at) and what the radiators give off at the flow
+    cap that will apply then (house_model.q_emitter at the floor). heat_cap is a policy cap (low and
+    long for COP, lifted so the floor stays reachable); this one is reality, and it may well leave the
+    floor unreachable -- that is the point: on 11-27 the plan counted on 8 kW at -3 C while the P60
+    made ~5.8, so it started pre-heating too late and the room sat below 21 until 12:30.
+
+    flow_cap = (lo, headroom, hi): the auto cap (house_model.flow_cap_auto) for that quarter's floor and
+    outside temperature, as wp_control will apply it; headroom None = lo as a fixed cap; None = no
+    emitter limit. A missing floor counts as 20 C. Never below q_min_at (the solver needs q_min <= q_max)."""
+    w = params["heat_pump"]
+    q = hm.q_max_at(w, t_out)
+    if flow_cap is not None and t_out is not None:
+        lo, headroom, hi = flow_cap
+        room = 20.0 if floor is None else floor
+        cap = lo if headroom is None else hm.flow_cap_auto(params, room, t_out, headroom, lo, hi)
+        q = min(q, hm.q_emitter(w, room, cap))
+    return round(max(q, hm.q_min_at(w, t_out)), 2)
 
 
 def heat_cap(house, floor, t_out, q_before=None):
@@ -730,12 +851,13 @@ def live_decision(params, res, room, outlet, running, flow_min, flow_cap):
 
 
 def run_live(db, now, room_now, bands, bump=None, lower=None, flow_min=28.0, flow_cap=50.0, params=None, q_prev=None,
-             flow_cap_auto=None):
+             flow_cap_auto=None, outside_rh=None):
     """Plan from live data and return (decision, plan, diagnostics). Raises on any problem, so the
     caller can fall back to the rule-based control. q_prev: the heat the previous cycle planned (kW, 0/None
     when off or unknown), so the smoothness penalty also holds across re-plans. It is our own plan, never a
     measurement, so it cannot ratchet. flow_cap_auto = (headroom, max) -> the cap follows the weather
-    (auto_flow_cap) with flow_cap as its lowest value; None -> flow_cap as a fixed cap."""
+    (auto_flow_cap) with flow_cap as its lowest value; None -> flow_cap as a fixed cap. outside_rh: outdoor
+    relative humidity now (%) for the defrost loss and the frost accumulator; None = DEFROST_RH_REF."""
     params = params or hm.load_params()
     p = params["house"]
     q0 = quarter(now)
@@ -760,7 +882,13 @@ def run_live(db, now, room_now, bands, bump=None, lower=None, flow_min=28.0, flo
         defrost = read_defrost(db, now)
     except Exception:            # without it the floor is simply not relaxed: the behaviour before 11-14
         defrost = None
-    inp = build_live_inputs(fut, now, bands, recent, bump_used, lower, defrost and defrost["end"], house=p)
+    inp = build_live_inputs(fut, now, bands, recent, bump_used, lower, defrost and defrost["end"], house=p,
+                            rh=outside_rh, params=params,
+                            flow_cap=(flow_cap, *flow_cap_auto) if flow_cap_auto else (flow_cap, None, None))
+    try:
+        frost = read_frost(db, now, outside_rh)
+    except Exception:            # logging only: the plan does not depend on it
+        frost = None
     inp["q_prev"] = q_prev
     res = plan(params, room_now, tm, inp, on0=running, off_minutes=off_min)
     if "on" not in res:
@@ -773,7 +901,8 @@ def run_live(db, now, room_now, bands, bump=None, lower=None, flow_min=28.0, flo
     diag = {"flow_cap": flow_cap, "flow_cap_floor": cap_floor, "flow_cap_out": cap_out,"tm": tm, "running": running, "off_min": off_min, "on_min": on_min, "start_water": start_water, "outlet": outlet, "slots": n,
             "bias": inp["t_out"][0] - fut[0]["t_out_fc"] if fut[0]["t_out_fc"] is not None else None,
             "cost": res["cost"], "times": [r["t"] for r in fut], "inputs": inp, "bump_skipped": bool(bump and not bump_used),
-            "defrost": defrost, "relax": defrost_relax(fut[0]["t"], defrost and defrost["end"])}
+            "defrost": defrost, "relax": defrost_relax(fut[0]["t"], defrost and defrost["end"]),
+            "frost": frost, "rh": outside_rh}
     return dec, res, diag
 
 

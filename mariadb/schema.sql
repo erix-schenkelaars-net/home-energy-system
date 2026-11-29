@@ -199,6 +199,16 @@ CREATE TABLE IF NOT EXISTS `energy` (
   `wp_shadow_room_t_c`                  float        DEFAULT NULL COMMENT 'pi5new input: gemeten kamertemp °C (= roomunit.room_t)',
   `wp_shadow_room_set_c`                float        DEFAULT NULL COMMENT 'pi5new input: kamer-setpoint °C (= Honeywell roomunit.room_set_t)',
   `wp_shadow_outside_c`                 float        DEFAULT NULL COMMENT 'pi5new input: buitentemp °C waarop de curve rekent (HA-sensor, KNMI-fallback)',
+  -- Outdoor humidity from the same zigbee2mqtt sensor (2026-11-25): input of the defrost model, logged so
+  -- the humidity term can be refitted on a full winter (it rests on 10 days of HA history so far).
+  `wp_shadow_outside_rh_pct`            float        DEFAULT NULL COMMENT 'outdoor relative humidity % (z2m sensor 5)',
+  -- Upstairs buffer zone (wp_control, 2026-11-26, logging only): the unheated first-floor landing is open
+  -- to the heated ground floor via the stairwell; above it sits an uninsulated attic. Landing vs attic
+  -- measures the heat lost through that ceiling, and gives the house model a measured upstairs temperature.
+  `upstairs_landing_t_c`                float        DEFAULT NULL COMMENT 'first-floor landing °C (z2m, wp_control, logging only)',
+  `upstairs_landing_rh_pct`             float        DEFAULT NULL COMMENT 'first-floor landing relative humidity %',
+  `attic_t_c`                           float        DEFAULT NULL COMMENT 'uninsulated attic above the landing °C (z2m, wp_control)',
+  `attic_rh_pct`                        float        DEFAULT NULL COMMENT 'attic relative humidity %',
   `wp_shadow_flow_target_c`             float        DEFAULT NULL COMMENT 'pi5new BEREKENDE aanvoer-target °C (6-punts curve; bij control_live=1 ook verstuurd via chSetTemp1)',
   `wp_cmd_heat`                         tinyint(1)   DEFAULT NULL COMMENT 'pi5new aan/uit-besluit: 1=heat gecommandeerd (chMode1=heat), 0=off (chMode1=off)',
   `wp_cmd_boost_c`                      float        DEFAULT NULL COMMENT 'pi5new room-comp boost °C bovenop de curve = P+I samen (gecapt op WP_ROOMCOMP_MAX en de ruimte tot WP_FLOW_CAP)',
@@ -211,6 +221,14 @@ CREATE TABLE IF NOT EXISTS `energy` (
   `wp_plan_elec_kw`                     float        DEFAULT NULL COMMENT 'planned electricity for the current quarter (kW, model COP)',
   `wp_plan_room_c`                      float        DEFAULT NULL COMMENT 'room the plan expects at the end of the current quarter (°C)',
   `wp_plan_mass_c`                      float        DEFAULT NULL COMMENT 'estimated building-mass temperature (observer on the measured room, °C)',
+  -- Defrost model (2026-11-25): the plan subtracts the expected defrost loss from the heat that reaches
+  -- the house. defrost_kw is that expectation for the current quarter; frost_ice/frost_eta are a frost
+  -- accumulator (expected defrosts summed over running time since the last one) and the moment it
+  -- predicts the next defrost. Logged, not planned on: kept so the prediction can be scored against
+  -- the defrosts that actually happen.
+  `wp_plan_defrost_kw`                  float        DEFAULT NULL COMMENT 'expected defrost loss while running, current quarter (kW)',
+  `wp_plan_frost_ice`                   float        DEFAULT NULL COMMENT 'frost accumulator since the last defrost (1 = defrost due)',
+  `wp_plan_frost_eta`                   datetime     DEFAULT NULL COMMENT 'predicted time of the next defrost',
   `honeywell_ot_thermo_ch_enable`       tinyint(1)   DEFAULT NULL COMMENT 'CH enabled',
   `honeywell_ot_thermo_ch_set_t_c`      float        DEFAULT NULL COMMENT 'Thermostat CH setpoint °C',
   `honeywell_ot_thermo_max_rel_mod_perc` float       DEFAULT NULL,

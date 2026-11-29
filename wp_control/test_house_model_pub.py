@@ -252,6 +252,108 @@ def _inputs(n, price=0.40, t_out=8.0, tmin=None):
             "tmin": [tmin] * n if not callable(tmin) else [tmin(k) for k in range(n)]}
 
 
+class TestPhysicalCap(unittest.TestCase):
+    """The heat the installation can really deliver (2026-11-27): the P60 at full speed (measured ~5.8 kW
+    at -3 C .. 7.3 at +2, never the old WP_QMAX of 8) and the radiators at the flow cap."""
+
+    def test_q_max_follows_the_outside_temperature(self):
+        self.assertAlmostEqual(hm.q_max_at(W, -3.0), 6.6 - 0.75)
+        self.assertAlmostEqual(hm.q_max_at(W, 2.0), 7.1)
+        self.assertLess(hm.q_max_at(W, -3.0), hm.q_max_at(W, 2.0))
+        self.assertEqual(hm.q_max_at(W, 40.0), W["q_max"])                 # never above q_max
+        self.assertEqual(hm.q_max_at(W, -40.0), hm.q_min_at(W, -40.0))     # never below q_min
+        self.assertEqual(hm.q_max_at({"q_max": 10.0}, -3.0), 10.0)         # no keys -> old behaviour
+
+    def test_emitter_is_the_inverse_of_flow_for_heat(self):
+        self.assertAlmostEqual(hm.q_emitter(W, 21.5, hm.flow_for_heat(W, 21.5, 5.5)), 5.5)
+        self.assertEqual(hm.q_emitter(W, 21.5, 20.0), 0.0)
+
+    def test_a_46_degree_cap_makes_the_radiators_the_limit_in_frost(self):
+        q46 = wpp.physical_cap(PARAMS, 22.2, -3.0, (42.0, 5.0, 46.0))
+        self.assertAlmostEqual(q46, round(hm.q_emitter(W, 22.2, 46.0), 2))
+        self.assertLess(q46, hm.q_max_at(W, -3.0))
+        # with a 55 C cap the compressor is the limit again
+        self.assertAlmostEqual(wpp.physical_cap(PARAMS, 22.2, -3.0, (42.0, 5.0, 55.0)), round(hm.q_max_at(W, -3.0), 2))
+        self.assertAlmostEqual(wpp.physical_cap(PARAMS, 22.2, -3.0), round(hm.q_max_at(W, -3.0), 2))  # no emitter limit
+
+    def test_never_below_q_min(self):
+        self.assertEqual(wpp.physical_cap(PARAMS, 22.0, -3.0, (25.0, None, 25.0)), hm.q_min_at(W, -3.0))
+
+    def test_live_inputs_hold_every_quarter_to_the_physical_cap(self):
+        t0 = datetime(2026, 11, 27, 0, 0)
+        rows = [{"t": t0 + timedelta(minutes=15 * k), "price": 0.4, "t_out_fc": -3.0, "pv_fc": 0.0} for k in range(48)]
+        bands = wpp.parse_comfort("00:00-24:00=22.0")
+        old = wpp.build_live_inputs(rows, t0, bands, [], house=P)
+        new = wpp.build_live_inputs(rows, t0, bands, [], house=P, params=PARAMS, flow_cap=(42.0, 5.0, 46.0))
+        for k in range(48):
+            self.assertLessEqual(new["qmax"][k], old["qmax"][k])
+            self.assertLessEqual(new["qmax"][k], wpp.physical_cap(PARAMS, new["tmin"][k], new["t_out"][k],
+                                                                  (42.0, 5.0, 46.0)) + 1e-9)
+        self.assertLess(max(new["qmax"]), wpp.QMAX)              # the plan no longer counts on 8 kW
+
+    def test_the_plan_respects_it(self):
+        inp = _inputs(24, t_out=-3.0, tmin=22.0)
+        cap = wpp.physical_cap(PARAMS, 22.0, -3.0, (42.0, 5.0, 46.0))
+        inp["qmax"] = [cap] * 24
+        res = wpp.plan(PARAMS, 21.0, 20.0, inp, on0=True)
+        self.assertTrue(all(q <= cap + 1e-6 for q in res["Q"]))
+
+
+class TestDefrostModel(unittest.TestCase):
+    """Expected defrosts (fit 2026-11-25 on the P60's own sensor) and the frost accumulator."""
+
+    def test_rate_by_temperature(self):
+        self.assertEqual(wpp.defrost_rate(5.0), 0.0)                      # above T0: none
+        self.assertEqual(wpp.defrost_rate(None), 0.0)
+        r0, rm2 = wpp.defrost_rate(0.0), wpp.defrost_rate(-2.0)
+        self.assertAlmostEqual(r0, wpp.DEFROST_RATE * wpp.DEFROST_T0)
+        self.assertGreater(rm2, r0)                                       # colder: more often
+
+    def test_humidity_scales_and_is_clamped(self):
+        base = wpp.defrost_rate(0.0)
+        self.assertAlmostEqual(wpp.defrost_rate(0.0, wpp.DEFROST_RH_REF), base)
+        self.assertGreater(wpp.defrost_rate(0.0, 95), base)
+        self.assertLess(wpp.defrost_rate(0.0, 75), base)
+        self.assertLessEqual(wpp.defrost_rate(0.0, 100 + 1000), base * 1.5 + 1e-9)
+        self.assertGreaterEqual(wpp.defrost_rate(0.0, -1000), base * 0.5 - 1e-9)
+
+    def test_loss_kw(self):
+        self.assertAlmostEqual(wpp.defrost_loss_kw(0.0), round(wpp.defrost_rate(0.0) * wpp.DEFROST_KWH, 3))
+        self.assertEqual(wpp.defrost_loss_kw(8.0), 0.0)
+
+    def test_frost_eta_counts_only_running_time(self):
+        t0 = datetime(2026, 11, 25, 12, 0)
+        rows = [(t0 + timedelta(minutes=5 * i), i % 2 == 0, 0.0) for i in range(24)]   # 2 h, half running
+        now = t0 + timedelta(hours=2)
+        ice, rate, eta = wpp.frost_eta(rows, now)
+        self.assertAlmostEqual(ice, round(12 * wpp.defrost_rate(0.0) * 5 / 60, 3))
+        self.assertAlmostEqual(eta, now + timedelta(hours=(1 - ice) / rate), delta=timedelta(minutes=1))   # ice/rate are rounded
+
+    def test_frost_eta_respects_the_minimum_gap_and_warm_weather(self):
+        now = datetime(2026, 11, 25, 12, 0)
+        ice, rate, eta = wpp.frost_eta([(now, True, -20.0)] * 40, now, last_end=now - timedelta(minutes=10))
+        self.assertEqual(eta, now + timedelta(minutes=wpp.DEFROST_MIN_GAP_MIN - 10))
+        self.assertEqual(wpp.frost_eta([(now, True, 8.0)], now)[2], None)
+
+    def test_planner_heats_more_when_it_expects_defrosts(self):
+        inp = _inputs(32, tmin=21.0, t_out=0.0)
+        base = wpp.plan(PARAMS, 21.0, 20.5, inp, on0=True)
+        inp["defrost_kw"] = [0.7] * 32
+        loss = wpp.plan(PARAMS, 21.0, 20.5, inp, on0=True)
+        self.assertGreater(sum(loss["Q"]), sum(base["Q"]) + 0.5 * 4)  # makes up ~0.7 kW over 8 h
+        for k in range(8, 32):                                         # and still holds the floor
+            self.assertGreaterEqual(loss["room"][k], 21.0 + wpp.MARGIN - 0.02)
+
+    def test_live_inputs_carry_the_loss_and_use_humidity_only_near_now(self):
+        t0 = datetime(2026, 11, 25, 12, 0)
+        rows = [{"t": t0 + timedelta(minutes=15 * k), "price": 0.4, "t_out_fc": 0.0, "pv_fc": 0.0} for k in range(48)]
+        inp = wpp.build_live_inputs(rows, t0, wpp.parse_comfort(""), [], rh=99.0)
+        self.assertEqual(len(inp["defrost_kw"]), 48)
+        near = int(wpp.DEFROST_RH_HOURS * 4)
+        self.assertAlmostEqual(inp["defrost_kw"][0], wpp.defrost_loss_kw(inp["t_out"][0], 99.0))
+        self.assertAlmostEqual(inp["defrost_kw"][near], wpp.defrost_loss_kw(inp["t_out"][near]))
+
+
 class TestForecastBias(unittest.TestCase):
     def test_bias_applied_now_and_fading(self):
         out = wpp.corrected_outside([8.0] * 96, [10.0] * 24, [8.0] * 24)      # sensor 2 K warmer

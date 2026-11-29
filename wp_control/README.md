@@ -178,6 +178,9 @@ them).
 | variable | default | meaning |
 |---|---|---|
 | `WP_OUTSIDE_TOPIC` | *(unset)* | zigbee2mqtt topic of the outdoor sensor, first choice (read straight from the broker, not via Home Assistant). **Set in `.env`** (own device name). Unset = KNMI forecast only |
+| `WP_LANDING_TOPIC` | *(unset)* | zigbee2mqtt topic of the first-floor landing sensor → `energy.upstairs_landing_t_c` / `_rh_pct`. **Logging only**, never used for control. Set in `.env` |
+| `WP_ATTIC_TOPIC` | *(unset)* | zigbee2mqtt topic of the sensor in the uninsulated attic above the landing → `energy.attic_t_c` / `_rh_pct`. Logging only. Set in `.env` |
+| `WP_ZONE_MAX_AGE_S` | `21600` | landing/attic value older than this → NULL (sensors report on change only) |
 | `WP_OUTSIDE_MAX_AGE_S` | `21600` | older than this = not used; fall back to the KNMI forecast. 6 h because the sensor only reports on change (gaps up to ~5 h at night) |
 | `WP_SCHED_TABLE` | `battery_schedule` | table holding the KNMI forecast (`forecast_temp_c`) for that fallback |
 | `WP_OUTSIDE_MIN` / `WP_OUTSIDE_MAX` | `-40` / `50` | values outside this range are ignored |
@@ -217,8 +220,9 @@ planning ahead on a model of the house:
 - `fit_house_model.py` - refits it (scored as the planner uses it: 24 h ahead from the measured
   room, the mass from an observer). Refit as colder weather brings data: there is none below 6 °C.
 - `wp_planner.py` - every quarter, 36 h ahead: on/off and heat per quarter at minimum electricity
-  cost, within `WP_COMFORT_MIN` (+0.2 K margin). Includes what the P60 does by itself: minimum
-  1.5 kW heat, no restart for ~60 min after any stop, COP falling with supply temperature.
+  cost, within `WP_COMFORT_MIN` (+ `WP_PLAN_MARGIN`). Includes what the P60 does by itself: minimum
+  1.5 kW heat, no restart for ~60 min after any stop, COP falling with supply temperature, and the
+  heat lost to defrosts below ~3.6 °C (see "Expected defrost loss").
   `backtest DAY [DAY...]` replays logged days on the model.
 
 Heat pump facts it relies on (measured 2026-11-03): the P60 stops by itself when its supply
@@ -277,6 +281,28 @@ stop itself, with an hour of restart lockout. It can only lower the planner's ta
 so the live water cannot ratchet it up (11-03). Not while the room is under the comfort floor, and
 applied after the 1 °C/cycle drop brake (the ramp sits at water + 3 by construction, so the drop is
 safe). The log shows `ontdooi-oploop: ...`; `WP_DEFROST_SOFTSTART=0` switches it off.
+
+**Expected defrost loss** (2026-11-25). The plan assumed every planned kW reached the house. Below ~4 °C
+it got only 88-91 % (11-22..11-24): each defrost costs ~1.7 kWh (the reverse cycle pulls heat back out of
+the water, plus the minutes without output), and on cold days there is one every 2-3 running hours. The
+house model itself was fine: replayed with the heat actually delivered it was off by +0.01..+0.02 K on
+average after 3 and 6 h. The planner now subtracts the expected loss from the heat that reaches the house
+in every quarter it runs (electricity stays on the full Q):
+
+    defrosts per running hour = 0.111 * max(0, 3.6 - T) * (1 + 0.26 * (RH - 85) / 10)     (factor clamped 0.5..1.5)
+    loss (kW) = that * 1.7 kWh
+
+Fitted on 11-15..11-25 (28 defrosts, 225 running hours) against the P60's **own** outside sensor, which
+is what its defrost control acts on; it fits clearly better than sensor 5 (Poisson nll 115 vs 128). While
+running the two sensors agree (mean −0.05 K), so the plan applies it to its bias-corrected forecast. The
+humidity term is the fitted value but not yet significant; the humidity of outdoor sensor 5 is now logged
+(`wp_shadow_outside_rh_pct`) for a refit, and used for the first `WP_DEFROST_RH_HOURS` of the plan (there
+is no humidity forecast). The exact moment of a defrost is not predictable enough to plan on: a frost
+accumulator (expected defrosts summed over running time since the last one) hit the next one within
+60 min in ~45 % of cases; gaps were never under 100 min (median 185). It is logged so its quality can be
+measured: `ontdooi 0.40/u -0.68kW (RH 88) ijs 0.62 -> volgende ~16:40` in `[PLAN]`, and
+`wp_plan_defrost_kw`, `wp_plan_frost_ice`, `wp_plan_frost_eta` in `energy`. The post-defrost floor relax
+stays: it handles a defrost that came at a bad moment.
 
 **Soft climb during a bump** (2026-11-16). The planner caps a bump's heat (`WP_QMAX`) but sends a
 flow target, the steady-state flow for that heat, often the 50 °C cap. The P60 sets its power from the
@@ -352,6 +378,19 @@ charging, the bump capped it to 5.0 and the flow target fell 1 K, so turning the
 heat. The `[PLAN]` log shows `bump-cap X.XXkW` while a bump is active and `vorst-cap X.XXkW` when the
 frost lift is above `WP_QMAX`.
 
+**Physical cap** (2026-11-27). On top of that policy cap, each quarter is held to what the installation
+can really deliver (`wp_planner.physical_cap`): the lower of
+- the P60 at full compressor speed, `house_model.q_max_at` = `q_max_c0 + q_max_cto × outside` from
+  `house_model_params.json` (measured 11-20..11-27, defrosts excluded: ~5.8 kW at -3 °C, 6.7 at 0,
+  7.3 at +2; it never reached the 8 kW `WP_QMAX` was set to), and
+- what the radiators give off at the flow cap that will apply in that quarter (`house_model.q_emitter`
+  at the comfort floor, with the same auto flow cap wp_control enforces). With `WP_FLOW_CAP_MAX=46` and a
+  floor of 22.2 °C that is ~4.9 kW, so in frost the radiators are the limit, not the compressor.
+
+Unlike the policy cap this one may leave the floor unreachable, and that is the point: on 11-27 the plan
+counted on 8 kW at -3 °C while the P60 made ~5.8, so it pre-heated too late and the room sat below 21 °C
+until 12:30. Knowing the real limit, the planner starts pre-heating earlier.
+
 **Bump during the restart lockout.** A bump that leaves less than `WP_BUMP_MIN_USABLE_MIN` (default 30)
 after the ~60 min restart lockout is left out of the plan: normal comfort floor, no heat cap, and
 `bump genegeerd` in the `[PLAN]` log. On 2026-11-08 a bump at 16:09 until 17:09, just after a stop at
@@ -382,6 +421,8 @@ room keeps falling for a while longer than predicted.
 | `WP_SOFTSTART_MIN` | `60` | soft restart: minutes from the start of a run during which the target is capped (0 = off) |
 | `WP_SOFTSTART_KP` | `4` | soft restart: °C supply above the curve per K the room is below the planned room in 1 h |
 | `WP_SOFTSTART_NEG` | `3` | soft restart: at most this many °C below the curve |
+| `WP_SOFTSTART_RATE_COLD` | `5` | in frost the flow ramps (soft restart, after a defrost, bump) climb up to this many °C per 5 min instead of `WP_SOFTSTART_RATE`. No overshoot risk there: the house needs far more than the P60's minimum heat (2026-11-27, after three ice stops the room took until 12:30 to recover). ≤ `WP_SOFTSTART_RATE` = off |
+| `WP_SOFTSTART_COLD_LO` / `_HI` | `1.8` / `2.4` | the band, as house need at the floor ÷ P60 minimum heat: normal rate at or below LO, the cold rate at or above HI, linear in between. With floor 21.8: +3 °C ≈ 1.7, 0 °C ≈ 2.0, −2 °C ≈ 2.2 |
 | `WP_COMFORT_MIN` | `07:00-09:00=20.8,09:00-13:00=21.3,13:00-16:00=21.7,16:00-01:00=20.5,01:00-07:00=19.5` | floor for the room per time band (`HH:MM-HH:MM=temp`, may cross midnight; no band = no requirement); upward steps become staircases, see the next three. Night 19.5 (was 18.0, 11-14): the room never got near 18, and the morning staircase is shorter from 19.5 |
 | `WP_COMFORT_STEP_K` | `0.1` | an upward step becomes stairs of this height per quarter, centred on the step: at the moment of the step half of it is made (rounded up), the rest after. Downward steps apply at once. 0 = hard steps |
 | `WP_COMFORT_STEP_MAX_K` | `0.2` | stair height when `WP_COMFORT_STEP_K` would take longer than `WP_COMFORT_RAMP_MAX_MIN` |
@@ -390,6 +431,11 @@ room keeps falling for a while longer than predicted.
 | `WP_COMFORT_TREF` | `5.0` | outside temperature (°C) at which the bands apply as written |
 | `WP_COMFORT_ADJ_UP` / `WP_COMFORT_ADJ_DOWN` | `0.5` / `0.3` | most the floor is raised in frost / lowered on mild days (K) |
 | `WP_COMFORT_OUT_AVG_H` | `6` | "outside" = the mean of the last this many hours (sensor history, then the corrected forecast): walls follow the weather slowly, one cold hour does not move the floor. The defrost relax and a manual lowering still apply on top; a bump does not get the shift |
+| `WP_PLAN_MARGIN` | `0.2` | K the plan keeps above the comfort floor. Was the model's p90 error; part of that was defrosts, so it can go lower now |
+| `WP_DEFROST_RATE` / `WP_DEFROST_T0` | `0.111` / `3.6` | expected defrosts per running hour = RATE * max(0, T0 − T_out) |
+| `WP_DEFROST_RH_COEF` / `WP_DEFROST_RH_REF` | `0.26` / `85` | humidity factor 1 + COEF * (RH − REF) / 10, clamped 0.5..1.5 |
+| `WP_DEFROST_KWH` | `1.7` | heat lost per defrost; `0` switches the expected defrost loss off |
+| `WP_DEFROST_RH_HOURS` | `6` | the measured humidity is used this far into the plan, then `WP_DEFROST_RH_REF` |
 | `WP_DEFROST_RELAX_K` | `0.2` | after a defrost the floor is this much lower, so the missed heat is made up in cheap hours (0 = off) |
 | `WP_DEFROST_RELAX_H` | `4` | ... for this many hours after the defrost ended, then back by `WP_COMFORT_STEP_K` per quarter; a new defrost extends it, it never adds up |
 | `WP_DEFROST_SOFTSTART` | `1` | after a defrost the target ramps up from the water like a soft restart (`ontdooi-oploop` in the log); `0` = off |

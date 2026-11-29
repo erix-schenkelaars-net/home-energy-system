@@ -324,6 +324,23 @@ class TestMqttOutside(unittest.TestCase):
     def test_implausible_is_none(self):
         self.assertIsNone(wp.parse_z2m_outside(self._p(999), self._now(), self._now(), 7200, -40, 50))
 
+    def test_humidity_from_the_same_payload(self):
+        seen = datetime(2026, 1, 5, 11, 55).astimezone().isoformat()
+        self.assertEqual(wp.parse_z2m_humidity(self._p(3.0, seen), self._now(), None, 7200), 68.6)
+        old = datetime(2026, 1, 5, 8, 0).astimezone().isoformat()
+        self.assertIsNone(wp.parse_z2m_humidity(self._p(3.0, old), self._now(), None, 7200))     # stale
+        self.assertIsNone(wp.parse_z2m_humidity(b'{"humidity":140}', self._now(), self._now(), 7200))
+        self.assertIsNone(wp.parse_z2m_humidity(b'{"temperature":3}', self._now(), self._now(), 7200))
+        self.assertIsNone(wp.parse_z2m_humidity(b'garbage', self._now(), self._now(), 7200))
+
+    def test_frost_text(self):
+        from datetime import datetime as dt
+        diag = {"inputs": {"defrost_kw": [0.68]}, "rh": 88.4,
+                "frost": {"ice": 0.62, "rate": 0.40, "eta": dt(2026, 1, 5, 16, 40)}}
+        self.assertEqual(wp.frost_text(diag), " | ontdooi 0.40/u -0.68kW (RH 88) ijs 0.62 -> volgende ~16:40")
+        self.assertTrue(wp.frost_text(diag, dt(2026, 1, 4, 22, 0)).endswith("volgende ~05-01 16:40"))   # not today
+        self.assertEqual(wp.frost_text({"inputs": {"defrost_kw": [0.0]}, "frost": {"rate": 0.0}}), "")
+
     def test_stale_is_none(self):
         seen = datetime(2026, 1, 5, 9, 0).astimezone().isoformat()      # 3 h old > 7200 s
         self.assertIsNone(wp.parse_z2m_outside(self._p(10.0, seen), self._now(), None, 7200, -40, 50))
@@ -400,15 +417,17 @@ class TestWriteShadow(unittest.TestCase):
     def test_shadow_upsert_own_columns(self):
         now = datetime(2026, 1, 5, 10, 3, 12)
         wp.write_shadow(wp.build_cfg(), room=21.2, room_set=21.0, outside=13.7,
-                        flow_target=32.4, heat=True, boost=2.0, i_term=0.5, now=now)
+                        flow_target=32.4, heat=True, boost=2.0, i_term=0.5, now=now, outside_rh=88.5)
         self.exec.assert_called_once()
         sql, params = self.exec.call_args.args
         for col in ("wp_shadow_room_t_c", "wp_shadow_room_set_c", "wp_shadow_outside_c",
-                    "wp_shadow_flow_target_c", "wp_cmd_heat", "wp_cmd_boost_c", "wp_cmd_i_c"):
+                    "wp_shadow_flow_target_c", "wp_cmd_heat", "wp_cmd_boost_c", "wp_cmd_i_c",
+                    "wp_shadow_outside_rh_pct"):
             self.assertIn(col, sql)
         self.assertIn("ON DUPLICATE KEY UPDATE", sql)                 # only its own columns
         self.assertEqual(params[0], datetime(2026, 1, 5, 10, 0))      # bucket -> 10:00
-        self.assertEqual(params[1:], (21.2, 21.0, 13.7, 32.4, 1, 2.0, 0.5))  # heat=True->1, boost, I
+        # heat=True->1, boost, I, outdoor humidity (2026-11-25, for the defrost model)
+        self.assertEqual(params[1:], (21.2, 21.0, 13.7, 32.4, 1, 2.0, 0.5, 88.5))
 
 
 class TestRoomCompBoost(unittest.TestCase):
@@ -1582,6 +1601,89 @@ class TestStartKick(unittest.TestCase):
             self.assertIsNone(wp.live_water())
         finally:
             wp._otev_prev.clear(); wp._otev_prev.update(saved)
+
+
+class TestRampRate(unittest.TestCase):
+    """Faster flow ramps in frost (2026-11-27): no overshoot risk once the house needs well over the
+    P60's minimum heat; normal rate on mild days, where the overshoot stops happened."""
+
+    # Ur + Um with a huge mass coupling H = the fitted series UA of 0.251 kW/K
+    PARAMS = {"house": {"Ur": 0.125, "Um": 0.126, "H": 1e9, "q0": 0.661},
+              "heat_pump": {"q_min": 1.5, "q_min_cold": 2.4, "q_min_cold_c": 5.0, "q_min_warm_c": 8.0}}
+
+    def setUp(self):
+        self.cfg = dict(wp.build_cfg(), softstart_rate=2.0)    # lo/hi/cold = the defaults
+
+    def rate(self, outside, floor=21.8, **over):
+        return wp.ramp_rate(dict(self.cfg, **over), outside, floor, params=self.PARAMS)
+
+    def test_mild_days_keep_the_normal_rate(self):
+        # the P60's minimum falls as it gets warmer, so mild days all sit at ratio ~1.5-1.7 < lo 1.8
+        for t in (10.0, 6.0, 3.0):
+            self.assertEqual(self.rate(t), (2.0, None), t)
+
+    def test_frost_ramps_fast(self):
+        # -3 C: need 0.251*24.8-0.661 = 5.56 kW vs 2.4 kW min -> ratio 2.32 -> 2 + (0.52/0.6)*3 = 4.6
+        rate, why = self.rate(-3.0)
+        self.assertAlmostEqual(rate, 4.6, places=1)
+        self.assertAlmostEqual(self.rate(0.0)[0], 3.0, places=1)  # ratio 2.0 -> a third of the way
+        self.assertIn("geen overshoot-risico", why)
+        self.assertEqual(self.rate(-10.0)[0], 5.0)                # capped at the cold rate
+
+    def test_off_or_missing_inputs_fall_back(self):
+        self.assertEqual(self.rate(-3.0, softstart_rate_cold=2.0), (2.0, None))   # cold <= base = off
+        self.assertEqual(self.rate(None), (2.0, None))
+        self.assertEqual(wp.ramp_rate(self.cfg, -3.0, None, params=self.PARAMS), (2.0, None))
+        self.assertEqual(wp.ramp_rate(self.cfg, -3.0, 21.8, params={"house": {}}), (2.0, None))
+
+
+class TestZoneSensors(unittest.TestCase):
+    """Landing + attic sensors (2026-11-26): logging only, own columns, stale/missing -> NULL."""
+
+    NOW = datetime(2026, 1, 5, 10, 3, 12)
+
+    def setUp(self):
+        self.exec = wp.mysql.connector.connect.return_value.cursor.return_value.execute
+        self.exec.reset_mock()
+        for z in wp.ZONES:
+            wp._zone_cache[z].update(payload=None, recv=None)
+        self.cfg = wp.build_cfg()
+        self.cfg.update(landing_topic="z2m/landing", attic_topic="z2m/attic")
+
+    def _msg(self, topic, t, rh, seen):
+        payload = json.dumps({"temperature": t, "humidity": rh, "last_seen": seen.isoformat()}).encode()
+        wp._on_zone_msg(wp._zone_topics(self.cfg), MagicMock(topic=topic, payload=payload))
+
+    def test_both_zones_upserted_into_own_columns(self):
+        self._msg("z2m/landing", 17.0, 39.9, self.NOW)
+        self._msg("z2m/attic", 4.3, 81.2, self.NOW)
+        wp.write_zones(self.cfg, now=self.NOW)
+        sql, params = self.exec.call_args.args
+        for col in ("upstairs_landing_t_c", "upstairs_landing_rh_pct", "attic_t_c", "attic_rh_pct"):
+            self.assertIn(col, sql)
+        self.assertIn("ON DUPLICATE KEY UPDATE", sql)
+        self.assertEqual(params, (datetime(2026, 1, 5, 10, 0), 17.0, 39.9, 4.3, 81.2))
+
+    def test_missing_or_stale_zone_is_null(self):
+        self._msg("z2m/landing", 17.0, 39.9, self.NOW - timedelta(hours=7))   # > 6 h old
+        self._msg("z2m/attic", 4.3, 81.2, self.NOW)
+        wp.write_zones(self.cfg, now=self.NOW)
+        self.assertEqual(self.exec.call_args.args[1][1:], (None, None, 4.3, 81.2))
+
+    def test_nothing_fresh_writes_nothing(self):
+        wp.write_zones(self.cfg, now=self.NOW)
+        self.exec.assert_not_called()
+
+    def test_unconfigured_zones_are_neither_heard_nor_written(self):
+        self.cfg.update(attic_topic=None)
+        self.assertEqual(wp._zone_topics(self.cfg), {"z2m/landing": "landing"})
+        self._msg("z2m/attic", 4.3, 81.2, self.NOW)                         # not ours -> ignored
+        self.assertIsNone(wp._zone_cache["attic"]["payload"])
+        self._msg("z2m/landing", 17.0, 39.9, self.NOW)
+        wp.write_zones(self.cfg, now=self.NOW)
+        sql, params = self.exec.call_args.args
+        self.assertNotIn("attic_t_c", sql)
+        self.assertEqual(params[1:], (17.0, 39.9))
 
 
 if __name__ == "__main__":

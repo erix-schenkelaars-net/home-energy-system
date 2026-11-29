@@ -119,6 +119,24 @@ def q_min_at(w, t_out):
     return cold + (w["q_min"] - cold) * (t_out - lo) / (hi - lo)
 
 
+def q_max_at(w, t_out):
+    """Highest heat (kW) the P60 delivers at full compressor speed, at an outside temperature.
+
+    Measured 2026-11-20..11-27 (status heating, > 5400 rpm, so defrosts excluded -- the planner counts
+    those separately): ~5.8 kW at -3 C, 6.3 at -2, 6.7 at 0, 7.3 at +2. It never reached the old
+    WP_QMAX of 8. Linear: q_max_c0 + q_max_cto * t_out, never below q_min_at, never above q_max.
+    Without the keys just q_max (the behaviour before 11-27)."""
+    c0, cto = w.get("q_max_c0"), w.get("q_max_cto")
+    if c0 is None or cto is None or t_out is None:
+        return w["q_max"]
+    return min(w["q_max"], max(q_min_at(w, t_out), c0 + cto * t_out))
+
+
+def q_emitter(w, room, flow):
+    """Heat (kW) the radiators give off at a supply temperature: the inverse of flow_for_heat."""
+    return max(0.0, w["k_emitter"] * (flow - room - w["spread"] / 2))
+
+
 def cop(w, t_out, t_flow):
     """COP at an outside and supply temperature, kept in a sane range."""
     return min(max(w["cop_c0"] + w["cop_cto"] * t_out + w["cop_ctw"] * t_flow, 1.5), 7.0)

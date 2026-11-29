@@ -324,6 +324,44 @@ def soft_start_flow(flow, base, room, want, running, on_min, cfg, start_water=No
     return cap, f"zachte herstart ({phase}): {flow} -> {cap}°C | " + " | ".join(why)
 
 
+def ramp_rate(cfg, outside, floor, params=None):
+    """PURE (given params): how fast the flow-target ramps (soft restart, after a defrost, bump) may
+    climb, in C per 5 min. Returns (rate, explanation or None).
+
+    The ramps exist against overshoot: the P60 overshoots and stops itself (an hour of lockout) when
+    the house takes LESS than its minimum heat, so the water climbs past the target even at minimum
+    power (11-04..11-08, all on mild days). In frost that cannot happen: at -2 C the house needs
+    ~5.3 kW against a minimum of ~2.4 kW, so the P60 can always modulate down. There the slow ramp only
+    costs comfort: on 2026-11-27, after three ice stops, each restart/defrost took ~50 min at
+    2 C/5 min to climb from ~30 to ~50 C, and the room sat below 21 from 05:00 to 12:30.
+
+    So: ratio = steady-state need at the floor (ua * (floor - outside) - q0) / q_min_at(outside).
+    At or below softstart_cold_lo the normal softstart_rate, at or above softstart_cold_hi
+    softstart_rate_cold, linear in between. Anything missing or failing -> the normal rate.
+    Mild days sit at ratio ~1.5-1.7 whatever the temperature (the P60's minimum falls as it gets
+    warmer), so lo 1.8 keeps them at the normal rate; with floor 21.8: +3 C 1.7, 0 C 2.0, -2 C 2.2."""
+    base = cfg["softstart_rate"]
+    fast = cfg.get("softstart_rate_cold", base)
+    lo, hi = cfg.get("softstart_cold_lo", 1.8), cfg.get("softstart_cold_hi", 2.4)
+    if fast <= base or outside is None or floor is None or hi <= lo:
+        return base, None
+    try:
+        import house_model as hm
+        params = params or hm.load_params()
+        h, w = params["house"], params["heat_pump"]
+        need = max(0.0, hm.ua(h) * (floor - outside) - h["q0"])
+        qmin = hm.q_min_at(w, outside)
+        ratio = need / qmin
+    except Exception:
+        return base, None
+    frac = min(1.0, max(0.0, (ratio - lo) / (hi - lo)))
+    rate = round(base + frac * (fast - base), 1)
+    if rate == base:
+        return base, None
+    return rate, (f"oploop {rate:g}°C/5min i.p.v. {base:g} (vraag {need:.1f} kW = {ratio:.1f}x minimum "
+                  f"{qmin:.1f} kW bij {outside}°C: geen overshoot-risico)")
+
+
 def planner_flow_drop(flow, last_cmd, running, max_drop, land_below=None, land_step=None, land_floor=None):
     """PURE: the planner's flow target falls by at most `max_drop` C per cycle below the PREVIOUS
     command while the heat pump runs (rising is immediate).
@@ -482,6 +520,14 @@ def build_cfg():
         # night and in stable weather. No report = unchanged; with 2 h it fell back to KNMI needlessly in
         # the middle of the morning warm-up (07:49-10:44).
         "outside_max_age": int(os.environ.get("WP_OUTSIDE_MAX_AGE_S", "21600")),
+        # upstairs buffer zone (2026-11-26): the unheated first-floor landing (open stairwell to the
+        # heated ground floor) and the uninsulated attic above it. LOGGING ONLY -- measures how much heat
+        # leaks up through the landing ceiling before anyone insulates it, and gives the house model a
+        # measured upstairs temperature later. Topics in .env (own device names); unset = not logged.
+        "landing_topic": os.environ.get("WP_LANDING_TOPIC") or None,
+        "attic_topic":   os.environ.get("WP_ATTIC_TOPIC") or None,
+        # same 6 h as the outdoor sensor: these TS0201s also only report on change
+        "zone_max_age":  int(os.environ.get("WP_ZONE_MAX_AGE_S", "21600")),
         # the OTThing DB row (room/setpoint/flame) counts only when younger than this; read_otthing
         # writes every 5 min, so 15 min = two missed rows
         "room_max_age_s": int(os.environ.get("WP_ROOM_MAX_AGE_S", "900")),
@@ -549,6 +595,11 @@ def build_cfg():
         "softstart_neg": float(os.environ.get("WP_SOFTSTART_NEG", "3")),    # max C below the heating curve
         "softstart_gap": float(os.environ.get("WP_SOFTSTART_GAP", "3")),    # start target = water + gap
         "softstart_rate": float(os.environ.get("WP_SOFTSTART_RATE", "1")),  # C of ramp per 5 min of run time
+        # faster ramps in frost (2026-11-27, see ramp_rate): up to RATE_COLD C/5 min once the house needs
+        # COLD_HI x the P60's minimum heat; normal rate at or below COLD_LO x. RATE_COLD <= RATE = off.
+        "softstart_rate_cold": float(os.environ.get("WP_SOFTSTART_RATE_COLD", "5")),
+        "softstart_cold_lo":   float(os.environ.get("WP_SOFTSTART_COLD_LO", "1.8")),
+        "softstart_cold_hi":   float(os.environ.get("WP_SOFTSTART_COLD_HI", "2.4")),
         # after a defrost the same ramp from the water (defrost_soft_flow); 0 = off
         "defrost_soft":  os.environ.get("WP_DEFROST_SOFTSTART", "1").strip() not in ("0", "", "false", "no"),
         # during a bump the same ramp, from our previous command (bump_soft_flow); 0 = off
@@ -1000,6 +1051,21 @@ def read_day_prices(cfg, day):
         return {}
 
 
+def _z2m_fresh(d, now_epoch, recv_epoch, max_age_s):
+    """PURE: is a z2m payload dict fresh? Age = last_seen (ISO or epoch ms) when z2m sends it, else the
+    moment we received the message (recv_epoch)."""
+    stamp_epoch = recv_epoch
+    stamp = d.get("last_seen")
+    if isinstance(stamp, str):
+        try:
+            stamp_epoch = datetime.fromisoformat(stamp).timestamp()
+        except ValueError:
+            pass                           # unparseable -> fall back to the receive time
+    elif isinstance(stamp, (int, float)) and stamp > 1e9:
+        stamp_epoch = stamp / 1000 if stamp > 1e12 else stamp      # z2m last_seen "epoch" format (ms)
+    return stamp_epoch is not None and now_epoch - stamp_epoch <= max_age_s
+
+
 def parse_z2m_outside(payload, now_epoch, recv_epoch, max_age_s, out_min, out_max):
     """PURE: a zigbee2mqtt sensor payload ({"temperature": .., "last_seen": ISO}) -> outside temperature
     (float, 1 decimal), or None on: invalid JSON / no numeric temperature / outside [out_min, out_max] /
@@ -1017,18 +1083,23 @@ def parse_z2m_outside(payload, now_epoch, recv_epoch, max_age_s, out_min, out_ma
         return None
     if not (out_min <= t <= out_max):
         return None
-    stamp_epoch = recv_epoch
-    stamp = d.get("last_seen")
-    if isinstance(stamp, str):
-        try:
-            stamp_epoch = datetime.fromisoformat(stamp).timestamp()
-        except ValueError:
-            pass                           # unparseable -> fall back to the receive time
-    elif isinstance(stamp, (int, float)) and stamp > 1e9:
-        stamp_epoch = stamp / 1000 if stamp > 1e12 else stamp      # z2m last_seen "epoch" format (ms)
-    if stamp_epoch is None or now_epoch - stamp_epoch > max_age_s:
+    if not _z2m_fresh(d, now_epoch, recv_epoch, max_age_s):
         return None                        # too old -> do not pass on a frozen value
     return round(t, 1)
+
+
+def parse_z2m_humidity(payload, now_epoch, recv_epoch, max_age_s):
+    """PURE: relative humidity (%, 1 decimal) from the same z2m outdoor-sensor payload, or None on invalid
+    JSON / no numeric humidity / outside 0..100 / older than max_age_s (same age rule as the temperature).
+    Used for the defrost model (wp_planner.defrost_rate) and logged to wp_shadow_outside_rh_pct."""
+    try:
+        d = json.loads(payload)
+        h = float(d.get("humidity"))
+    except Exception:
+        return None
+    if not (0.0 <= h <= 100.0) or not _z2m_fresh(d, now_epoch, recv_epoch, max_age_s):
+        return None
+    return round(h, 1)
 
 
 # outdoor sensor listener: the z2m topic is retained, so on (re)connect the last value arrives at once
@@ -1071,6 +1142,104 @@ def read_mqtt_outside(cfg, now_epoch=None):
         return None
     now_epoch = datetime.now().timestamp() if now_epoch is None else now_epoch
     return parse_z2m_outside(payload, now_epoch, recv, cfg["outside_max_age"], cfg["out_min"], cfg["out_max"])
+
+
+def read_mqtt_outside_rh(cfg, now_epoch=None):
+    """Outdoor relative humidity from the cached sensor message, or None."""
+    with _outside_lock:
+        payload, recv = _outside_cache["payload"], _outside_cache["recv"]
+    if payload is None:
+        return None
+    now_epoch = datetime.now().timestamp() if now_epoch is None else now_epoch
+    return parse_z2m_humidity(payload, now_epoch, recv, cfg["outside_max_age"])
+
+
+# ── upstairs buffer zone sensors (landing + attic): logging only, never used for control ─────────
+ZONES = ("landing", "attic")
+ZONE_COLS = {"landing": ("upstairs_landing_t_c", "upstairs_landing_rh_pct"),
+             "attic":   ("attic_t_c", "attic_rh_pct")}
+_zone_cache = {z: {"payload": None, "recv": None} for z in ZONES}
+_zone_lock  = threading.Lock()
+
+
+def _zone_topics(cfg):
+    """topic -> zone for every zone whose topic is configured."""
+    return {cfg[f"{z}_topic"]: z for z in ZONES if cfg.get(f"{z}_topic")}
+
+
+def _on_zone_msg(topics, msg):
+    """Keep the newest raw payload + receive time for the zone this topic belongs to (thread-safe)."""
+    z = topics.get(msg.topic)
+    if z is None:
+        return
+    with _zone_lock:
+        _zone_cache[z].update(payload=msg.payload, recv=datetime.now().timestamp())
+
+
+def start_zone_listener(cfg):
+    """Background MQTT client on the landing/attic topics. Best effort -> None."""
+    topics = _zone_topics(cfg)
+    if not topics:
+        return None
+    try:
+        c = mqtt_client.Client()
+        if cfg["mqtt_user"]:
+            c.username_pw_set(cfg["mqtt_user"], cfg["mqtt_pass"])
+        c.on_message = lambda cl, u, msg: _on_zone_msg(topics, msg)
+        c.on_connect = lambda cl, u, f, rc, *a: [cl.subscribe(t) for t in topics]
+        c.connect(cfg["broker"], cfg["port"], 30)
+        c.loop_start()
+        dbg("ZONE", f"luistert op {', '.join(f'{z}={t!r}' for t, z in topics.items())}")
+        return c
+    except Exception as e:
+        dbg("ZONE", f"listener-start faalde: {e}")
+        return None
+
+
+def read_zone(cfg, zone, now_epoch=None):
+    """(temperature, humidity) of one zone from its cached z2m message; each None when absent/stale/invalid."""
+    with _zone_lock:
+        payload, recv = _zone_cache[zone]["payload"], _zone_cache[zone]["recv"]
+    if payload is None:
+        return None, None
+    now_epoch = datetime.now().timestamp() if now_epoch is None else now_epoch
+    return (parse_z2m_outside(payload, now_epoch, recv, cfg["zone_max_age"], cfg["out_min"], cfg["out_max"]),
+            parse_z2m_humidity(payload, now_epoch, recv, cfg["zone_max_age"]))
+
+
+def ensure_zone_columns(cfg):
+    """Idempotent: the landing/attic columns in energy. Best effort."""
+    try:
+        c = mysql.connector.connect(ssl_disabled=True, connection_timeout=5, **cfg["db"])
+        cur = c.cursor()
+        adds = ", ".join(f"ADD COLUMN IF NOT EXISTS `{col}` float DEFAULT NULL"
+                         for z in ZONES for col in ZONE_COLS[z])
+        cur.execute(f"ALTER TABLE {cfg['db_table']} {adds}")
+        c.commit(); cur.close(); c.close()
+    except Exception as e:
+        dbg("ZONE", f"ensure_zone_columns faalde: {e}")
+
+
+def write_zones(cfg, now=None):
+    """Upsert the configured zones' temperature + humidity into the energy bucket (own columns only).
+    Nothing fresh at all -> no write (the columns stay NULL, which is honest)."""
+    now = now or datetime.now()
+    cols, vals = [], []
+    for z in ZONES:
+        if not cfg.get(f"{z}_topic"):
+            continue
+        t, rh = read_zone(cfg, z, now.timestamp())
+        cols += ZONE_COLS[z]
+        vals += [t, rh]
+    if not cols or all(v is None for v in vals):
+        return
+    try:
+        c = mysql.connector.connect(ssl_disabled=True, connection_timeout=5, **cfg["db"])
+        cur = c.cursor()
+        cur.execute(er.upsert_sql(cols, cfg["db_table"]), (er.bucket(now), *vals))
+        c.commit(); cur.close(); c.close()
+    except Exception as e:
+        dbg("ZONE", f"write_zones faalde: {e}")
 
 
 def _mqtt_publish(topic, payload, cfg, dry_run, retain=False):
@@ -1439,6 +1608,7 @@ def ensure_shadow_columns(cfg):
                     f"ADD COLUMN IF NOT EXISTS `wp_shadow_room_t_c` float DEFAULT NULL, "
                     f"ADD COLUMN IF NOT EXISTS `wp_shadow_room_set_c` float DEFAULT NULL, "
                     f"ADD COLUMN IF NOT EXISTS `wp_shadow_outside_c` float DEFAULT NULL, "
+                    f"ADD COLUMN IF NOT EXISTS `wp_shadow_outside_rh_pct` float DEFAULT NULL, "
                     f"ADD COLUMN IF NOT EXISTS `wp_shadow_flow_target_c` float DEFAULT NULL, "
                     f"ADD COLUMN IF NOT EXISTS `wp_cmd_heat` tinyint(1) DEFAULT NULL, "
                     f"ADD COLUMN IF NOT EXISTS `wp_cmd_boost_c` float DEFAULT NULL, "
@@ -1449,7 +1619,8 @@ def ensure_shadow_columns(cfg):
         dbg("SHADOW", f"ensure_shadow_columns faalde: {e}")
 
 
-def write_shadow(cfg, room, room_set, outside, flow_target, heat=None, boost=None, i_term=None, now=None):
+def write_shadow(cfg, room, room_set, outside, flow_target, heat=None, boost=None, i_term=None, now=None,
+                 outside_rh=None):
     """Log into the energy bucket what pi5new does/would do: the room + setpoint read in (inputs), the
     flow target (curve + room comp), the on/off decision (wp_cmd_heat), the applied room comp boost
     (wp_cmd_boost_c = P+I together) and the integrator separately (wp_cmd_i_c), for tuning Kp/Ki. With
@@ -1457,13 +1628,13 @@ def write_shadow(cfg, room, room_set, outside, flow_target, heat=None, boost=Non
     Best effort."""
     now = now or datetime.now()
     cols = ["wp_shadow_room_t_c", "wp_shadow_room_set_c", "wp_shadow_outside_c",
-            "wp_shadow_flow_target_c", "wp_cmd_heat", "wp_cmd_boost_c", "wp_cmd_i_c"]
+            "wp_shadow_flow_target_c", "wp_cmd_heat", "wp_cmd_boost_c", "wp_cmd_i_c", "wp_shadow_outside_rh_pct"]
     try:
         c = mysql.connector.connect(ssl_disabled=True, connection_timeout=5, **cfg["db"])
         cur = c.cursor()
         cur.execute(er.upsert_sql(cols, cfg["db_table"]),
                     (er.bucket(now), room, room_set, outside, flow_target,
-                     None if heat is None else int(heat), boost, i_term))
+                     None if heat is None else int(heat), boost, i_term, outside_rh))
         c.commit(); cur.close(); c.close()
     except Exception as e:
         dbg("SHADOW", f"write_shadow faalde: {e}")
@@ -1480,7 +1651,10 @@ def ensure_plan_columns(cfg):
                     f"ADD COLUMN IF NOT EXISTS `wp_plan_q_kw` float DEFAULT NULL, "
                     f"ADD COLUMN IF NOT EXISTS `wp_plan_elec_kw` float DEFAULT NULL, "
                     f"ADD COLUMN IF NOT EXISTS `wp_plan_room_c` float DEFAULT NULL, "
-                    f"ADD COLUMN IF NOT EXISTS `wp_plan_mass_c` float DEFAULT NULL")
+                    f"ADD COLUMN IF NOT EXISTS `wp_plan_mass_c` float DEFAULT NULL, "
+                    f"ADD COLUMN IF NOT EXISTS `wp_plan_defrost_kw` float DEFAULT NULL, "
+                    f"ADD COLUMN IF NOT EXISTS `wp_plan_frost_ice` float DEFAULT NULL, "
+                    f"ADD COLUMN IF NOT EXISTS `wp_plan_frost_eta` datetime DEFAULT NULL")
         cur.execute("""CREATE TABLE IF NOT EXISTS wp_plan (
                          slot_dt DATETIME NOT NULL PRIMARY KEY,
                          heat_kwh FLOAT, elec_kwh FLOAT, room_c FLOAT, on_flag TINYINT(1),
@@ -1514,9 +1688,13 @@ def write_plan(cfg, mode, dec=None, res=None, diag=None, now=None):
     try:
         c = mysql.connector.connect(ssl_disabled=True, connection_timeout=5, **cfg["db"])
         cur = c.cursor()
-        cols = ["wp_plan_mode", "wp_plan_q_kw", "wp_plan_elec_kw", "wp_plan_room_c", "wp_plan_mass_c"]
-        vals = (mode, None, None, None, None) if dec is None else \
-               (mode, round(dec["q"], 3), round(dec["elec"], 3), round(dec["room_next"], 2), round(diag["tm"], 2))
+        cols = ["wp_plan_mode", "wp_plan_q_kw", "wp_plan_elec_kw", "wp_plan_room_c", "wp_plan_mass_c",
+                "wp_plan_defrost_kw", "wp_plan_frost_ice", "wp_plan_frost_eta"]
+        frost = (diag or {}).get("frost") or {}
+        dfk = ((diag or {}).get("inputs") or {}).get("defrost_kw") or [None]
+        vals = (mode, None, None, None, None, None, None, None) if dec is None else \
+               (mode, round(dec["q"], 3), round(dec["elec"], 3), round(dec["room_next"], 2), round(diag["tm"], 2),
+                dfk[0], frost.get("ice"), frost.get("eta"))
         cur.execute(er.upsert_sql(cols, cfg["db_table"]), (er.bucket(now),) + vals)
         if res is not None:
             inp = diag["inputs"]
@@ -1711,6 +1889,22 @@ def command_wp(cfg, heat, flow, sp=None):
         _mqtt_publish(f"{cfg['base_topic']}/chMode{ch}/set", "off", cfg, dry, retain=True)
 
 
+def frost_text(diag, now=None):
+    """PURE: the defrost part of the [PLAN] log line, '' when the model expects no defrosts. Log text
+    stays Dutch (grepped): ' | ontdooi 0.40/u -0.68kW (RH 88) ijs 0.62 -> volgende ~16:40'."""
+    frost = diag.get("frost") or {}
+    dfk = ((diag.get("inputs") or {}).get("defrost_kw") or [0.0])[0] or 0.0
+    if not dfk and not frost.get("rate"):
+        return ""
+    rh = "" if diag.get("rh") is None else f" (RH {diag['rh']:.0f})"
+    txt = f" | ontdooi {frost.get('rate') or 0:.2f}/u -{dfk:.2f}kW{rh}"
+    eta = frost.get("eta")
+    if eta is not None:
+        when = f"{eta:%H:%M}" if now is None or eta.date() == now.date() else f"{eta:%d-%m %H:%M}"
+        txt += f" ijs {frost.get('ice', 0):.2f} -> volgende ~{when}"
+    return txt
+
+
 def plan_cycle(cfg, now, room, ovr_state):
     """Run the planner for this cycle and log it. Returns the decision, or None on any failure
     (the caller then keeps the rule-based decision). numpy/scipy are imported here, so wp_control
@@ -1726,7 +1920,8 @@ def plan_cycle(cfg, now, room, ovr_state):
         dec, res, diag = wp_planner.run_live(cfg["db"], now, room, bands, bump, lower, cfg["flow_min"], cfg["flow_cap"],
                                              q_prev=ovr_state.get("last_q"),
                                              flow_cap_auto=((cfg["flow_cap_headroom"], cfg["flow_cap_max"])
-                                                            if cfg.get("flow_cap_auto") else None))
+                                                            if cfg.get("flow_cap_auto") else None),
+                                             outside_rh=read_mqtt_outside_rh(cfg))
     except Exception as e:
         dbg("PLAN", f"planner faalde: {type(e).__name__}: {e}")
         write_plan(cfg, 2 if mode == 1 else 0, now=now)
@@ -1741,6 +1936,7 @@ def plan_cycle(cfg, now, room, ovr_state):
     cap_now = ((diag.get("inputs") or {}).get("qmax") or [None])[0]
     if cap_now is not None and (bump or cap_now > wp_planner.QMAX):     # only when it is not the plain WP_QMAX
         relax_txt += f" | {'bump-cap' if bump else 'vorst-cap'} {cap_now:.2f}kW"
+    relax_txt += frost_text(diag, now)
     if diag.get("flow_cap_floor") is not None:
         out_txt = "?" if diag.get("flow_cap_out") is None else f"{diag['flow_cap_out']:.1f}"
         relax_txt += f" | aanvoer-cap {diag['flow_cap']:.1f}°C (vloer {diag['flow_cap_floor']:.2f} bij {out_txt}°C)"
@@ -1788,6 +1984,9 @@ def main():
                 f"gedempt: leak {cfg['rc_damp_leak']}/band {cfg['rc_damp_band']}°C, I-max {cfg['rc_i_max']}, "
                 f"boost -{cfg['rc_neg_max']}..+{cfg['rc_max']}°C), aanvoer {cfg['flow_min']}..{cfg['flow_cap']}°C")
     start_outside_listener(cfg)
+    if _zone_topics(cfg):
+        ensure_zone_columns(cfg)
+        start_zone_listener(cfg)
     if cfg["valve_log"]:
         ensure_valve_columns(cfg)
         start_valve_listener(cfg)
@@ -1828,6 +2027,7 @@ def main():
     while True:
         if cfg["valve_log"]:
             write_valve(cfg)              # write the fresh cached state (from reports + the previous /get)
+        write_zones(cfg)                  # landing + attic (logging only)
         room, outside, sp_db, flame = read_latest(cfg)
         room_live = live_room()                      # ~5 s fresh; first choice, the DB row lags up to 5 min
         if room_live is not None:
@@ -1917,8 +2117,13 @@ def main():
                     if heat:
                         tmin_now = planned.get("tmin_now")
                         below_floor = tmin_now is not None and room is not None and room < tmin_now
+                        # all three ramps below climb faster in frost (no overshoot risk there)
+                        rate, why = ramp_rate(cfg, ot, tmin_now)
+                        if why:
+                            dbg("PLAN", why)
+                        rcfg = dict(cfg, softstart_rate=rate)
                         flow, why = soft_start_flow(flow, base, room, planned["room_1h"],
-                                                    planned["running"], planned["on_min"], cfg,
+                                                    planned["running"], planned["on_min"], rcfg,
                                                     planned["start_water"], below_floor=below_floor)
                         if why:
                             dbg("PLAN", why)
@@ -1929,11 +2134,11 @@ def main():
                         water = live_water()
                         # after the drop brake: the ramp sits at water + gap by construction, so a drop of more
                         # than flow_max_drop is safe here, and the brake would otherwise undo it
-                        flow, why = defrost_soft_flow(flow, planned.get("defrost"), now, water, cfg, below_floor)
+                        flow, why = defrost_soft_flow(flow, planned.get("defrost"), now, water, rcfg, below_floor)
                         if why:
                             dbg("PLAN", why)
                         flow, why = bump_soft_flow(flow, bump_minutes_left(ovr_state, now) > 0,
-                                                   planned["running"], last_cmd, water, cfg)
+                                                   planned["running"], last_cmd, water, rcfg)
                         if why:
                             dbg("PLAN", why)
                         flow, why = start_kick_flow(flow, planned["running"],
@@ -1965,7 +2170,7 @@ def main():
                     f"-> {'HEAT ' + str(flow) + '°C' if heat else 'OFF'}"
                     f"{'' if off_above == cfg['heat_off_above'] else f' (uitrol: uit bij sp+{off_above})'}")
         write_shadow(cfg, room=room, room_set=sp, outside=ot, flow_target=flow,
-                     heat=heat, boost=boost, i_term=i_term)
+                     heat=heat, boost=boost, i_term=i_term, outside_rh=read_mqtt_outside_rh(cfg))
 
         # poke the valve plug to publish a FRESH state+power for the next cycle
         if cfg["valve_log"]:
