@@ -322,6 +322,27 @@ class TestCalculateDynamicLimits(unittest.TestCase):
 # ══════════════════════════════════════════════════════════════════════════════
 # G.  read_today_energy_from_db() — DB read mock
 # ══════════════════════════════════════════════════════════════════════════════
+class TestVminAlertStep(unittest.TestCase):
+    """vmin-taper push only when the taper starts above 25 % SoC (2026-11-27): at full current the
+    weakest cell reaches 3120 mV at ~21-24 % every cycle, which is normal; the taper itself still runs."""
+
+    def test_near_the_floor_no_push_and_no_clear(self):
+        self.assertEqual(mod.vmin_alert_step(True, False, False, 23.5), (None, False))   # 11-26 19:48
+        self.assertEqual(mod.vmin_alert_step(True, True, False, 21.0), (None, False))    # taper continues
+        self.assertEqual(mod.vmin_alert_step(False, True, False, 19.9), (None, False))   # no "stopped" push
+
+    def test_early_sag_pushes_and_clears(self):
+        self.assertEqual(mod.vmin_alert_step(True, False, False, 25.7), ("trigger", True))  # 11-20 18:43
+        self.assertEqual(mod.vmin_alert_step(True, True, True, 22.0), (None, True))         # stays sent
+        self.assertEqual(mod.vmin_alert_step(False, True, True, 25.6), ("clear", False))
+
+    def test_unknown_soc_fails_loud(self):
+        self.assertEqual(mod.vmin_alert_step(True, False, False, None), ("trigger", True))
+
+    def test_exactly_at_the_threshold_is_quiet(self):
+        self.assertEqual(mod.vmin_alert_step(True, False, False, mod.VMIN_ALERT_MIN_SOC), (None, False))
+
+
 class TestReadTodayEnergy(unittest.TestCase):
 
     def _mock_db(self, row):

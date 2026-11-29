@@ -50,7 +50,7 @@ All tapers are **discharge-only for vdelta and vmin** — they never restrict ch
 |-----------|-------------|----------------|
 | SoC | Starts at 87 %, reaches 0 at 89.8 % | Starts at 23 %, reaches 0 at 20.2 % |
 | Cell voltage (vmax) | Starts at 3400 mV, reaches 0 at 3500 mV | — |
-| Cell voltage (vmin) | — | Starts at 3150 mV, reaches 0 at 2950 mV |
+| Cell voltage (vmin) | — | Starts at 3120 mV, reaches 0 at 2950 mV |
 | Temperature (high) | Starts at 40 °C, reaches 0 at 55 °C | Same |
 | Temperature (cold) | Starts at 10 °C, reaches 0 at 5 °C | No cold limit on discharge |
 | Cell voltage spread (vdelta) | — | Starts at 25 mV, reaches 0 at 35 mV |
@@ -76,7 +76,7 @@ When a debounced taper condition starts or stops, `read_seplos` calls `common/ba
 | Alert key | Triggers when |
 |-----------|---------------|
 | `vdelta_taper` | vdelta ≥ 25 mV for 5 consecutive readings |
-| `vmin_taper` | vmin ≤ 3150 mV for 5 consecutive readings |
+| `vmin_taper` | vmin ≤ 3120 mV for 5 consecutive readings, **and SoC > 25 %** (`VMIN_ALERT_MIN_SOC`). Below that the taper still runs but sends no push: at full discharge current the weakest cell reaches 3120 mV at ~21-24 % every cycle, which is normal (2026-11-27) |
 
 Each alert writes to `alert_latch` in MariaDB (separate `trigger_message` and stop `message` columns — the trigger text is never overwritten) and publishes to MQTT topic `battery/alert` (retain=True) so Home Assistant fires a TTS phone notification.
 
@@ -110,6 +110,7 @@ Thresholds shared with `control_growatt` are in `common/battery_constants.py`. T
 | `MQTT_BROKER`, `MQTT_PORT`, `MQTT_USERNAME`, `MQTT_PASSWORD` | MQTT broker for alerts |
 | `VDELTA_TAPER_START_MV` | 25 mV — begin discharge taper on cell spread |
 | `VDELTA_TAPER_END_MV` | 35 mV — full discharge cutoff on cell spread |
-| `VMIN_TAPER_START_MV` | 3150 mV — begin discharge taper on min cell voltage |
+| `VMIN_TAPER_START_MV` | 3120 mV — begin discharge taper on min cell voltage (EVE MB31 datasheet cut-off is 2.5 V above 0 °C, so this is an early guard, not cell protection) |
+| `VMIN_ALERT_MIN_SOC` | 25 % — the vmin-taper push is only sent above this SoC |
 | `VMIN_TAPER_END_MV` | 2950 mV — full discharge cutoff on min cell voltage |
 | `TAPER_DEBOUNCE` | 5 readings — consecutive readings needed before taper + alert activate |

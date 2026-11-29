@@ -68,6 +68,12 @@ VMIN_TAPER_START_MV = 3120     # mV - begin voltage discharge taper. Must stay b
                                #      voltage reached at the planned 20% SoC floor (~3146 mV
                                #      measured), else it fires every cycle at ~0% throttle.
 VMIN_TAPER_END_MV = 2950       # mV - hard discharge floor (0 A)
+VMIN_ALERT_MIN_SOC = 25.0      # % - only ALERT on the vmin taper above this SoC. At full discharge
+                               #      current (~60 A) the weakest cell reaches 3120 mV at ~21-24 %
+                               #      SoC (11-23..11-26: 3094-3126 mV at the 20 % floor), so near the
+                               #      floor the taper is normal and an alert there is noise. The taper
+                               #      itself still runs. Above 25 % it means a cell sags early (11-20:
+                               #      3021 mV at 25.7 %, vdelta 136 mV) -- that one is worth a push.
 
 # Cell-frame plausibility. Three times between 17 and 20 July a single poll came back with a
 # contiguous *tail* of the 16-cell block (cells 7-16, 14-16, 10-16 -- a different length each time)
@@ -108,6 +114,20 @@ PACK_SUM_TOL_MV        = 60    # mV - max gap between the 16-cell sum and the te
 
 VDELTA_TAPER_START_MV = 25     # mV - begin reducing discharge when cells diverge
 VDELTA_TAPER_END_MV   = 35     # mV - discharge = 0A (well below EVE MB31 BMS intervention ~100 mV)
+
+def vmin_alert_step(active, last_active, alerted, soc, min_soc=VMIN_ALERT_MIN_SOC):
+    """PURE: what the vmin-taper ALERT does this poll -> (action, alerted), action 'trigger' / 'clear' /
+    None. The taper (current limit) is separate and always follows `active`; only the push is gated:
+    it fires when the taper starts above `min_soc` (or SoC unknown -- fail loud), and is cleared only
+    if it was actually sent, so a taper near the floor neither alerts nor posts a "stopped" message."""
+    if active and not last_active:
+        if soc is None or soc > min_soc:
+            return "trigger", True
+        return None, False
+    if not active and last_active:
+        return ("clear" if alerted else None), False
+    return None, alerted
+
 
 REST_CURRENT_A = 2.0           # A  - |I| below this counts as "at rest" (worst cell's extra
                                #      internal resistance, ~0.15 mOhm, then drops < 0.5 mV)
@@ -888,6 +908,7 @@ def main():
         LP_ACTION_INTERVAL   = 30.0   # seconds between battery_schedule queries
         last_vdelta_taper_active = False
         last_vmin_taper_active   = False
+        vmin_alerted             = False   # the vmin-taper push was sent for the current taper event
         sph_logged_this_event    = False   # log the SPH cross-check once per limit event, not every poll
         vdelta_taper_count  = 0   # consecutive readings >= VDELTA_TAPER_START_MV
         vmin_taper_count    = 0   # consecutive readings <= VMIN_TAPER_START_MV
@@ -1004,15 +1025,20 @@ def main():
                 alert_clear('vdelta_taper', msg)
             last_vdelta_taper_active = vdelta_taper_active
 
+            action, vmin_alerted = vmin_alert_step(vmin_taper_active, last_vmin_taper_active,
+                                                   vmin_alerted, soc)
             if vmin_taper_active and not last_vmin_taper_active:
                 msg = (f"Vmin taper: cel#{vmin_idx}={vmin_worst} mV (grens {VMIN_TAPER_START_MV} mV) "
                        f"vdelta={vdelta_worst} mV soc={soc}%")
-                dbg(1, DEBUG_MAIN, "MAIN", f"⚠ VMIN taper STARTED: {msg}")
-                alert_trigger('vmin_taper', msg)
+                dbg(1, DEBUG_MAIN, "MAIN", f"⚠ VMIN taper STARTED: {msg}"
+                    + ("" if action == "trigger" else f" (geen melding: soc <= {VMIN_ALERT_MIN_SOC:g}%)"))
+                if action == "trigger":
+                    alert_trigger('vmin_taper', msg)
             elif not vmin_taper_active and last_vmin_taper_active:
                 msg = f"Vmin taper gestopt: cel#{vmin_idx}={vmin} mV soc={soc}%"
                 dbg(1, DEBUG_MAIN, "MAIN", f"✓ VMIN taper STOPPED: {msg}")
-                alert_clear('vmin_taper', msg)
+                if action == "clear":
+                    alert_clear('vmin_taper', msg)
             last_vmin_taper_active = vmin_taper_active
 
             # Effective values passed to taper calculation: worst-case over debounce window,
