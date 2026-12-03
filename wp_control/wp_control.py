@@ -362,6 +362,42 @@ def ramp_rate(cfg, outside, floor, params=None):
                   f"{qmin:.1f} kW bij {outside}°C: geen overshoot-risico)")
 
 
+def _hhmm_min(s):
+    """'HH:MM' -> minutes after midnight."""
+    return int(s[:2]) * 60 + int(s[3:5])
+
+
+def warm_flow_floor(cfg, now):
+    """PURE: the minimum flow target that keeps the radiators warm to the touch (2026-12-01).
+
+    The planner runs low and slow (best COP); late in the afternoon that meant 32-36 C water: the room
+    held 21.5 but the radiators felt lukewarm, so the house felt cold early. From warm_from to
+    warm_until the target is at least warm_flow; after warm_until it fades linearly to nothing over
+    warm_ramp_min minutes. Returns (floor or None, explanation or None). warm_flow <= 0 = off."""
+    level = cfg.get("warm_flow", 0) or 0
+    if level <= 0:
+        return None, None
+    mm = now.hour * 60 + now.minute + now.second / 60
+    a, b = _hhmm_min(cfg["warm_from"]), _hhmm_min(cfg["warm_until"])
+    ramp = max(0.0, cfg.get("warm_ramp_min", 0) or 0)
+    if a <= mm < b:
+        return level, f"warme radiatoren tot {cfg['warm_until']}: aanvoer >= {level:g}°C"
+    if ramp > 0 and b <= mm < b + ramp:
+        frac = 1 - (mm - b) / ramp
+        floor = round(cfg["flow_min"] + frac * (level - cfg["flow_min"]), 1)
+        if floor > cfg["flow_min"]:
+            return floor, f"warme radiatoren afbouw na {cfg['warm_until']}: aanvoer >= {floor:g}°C"
+    return None, None
+
+
+def apply_warm_floor(flow, floor, cap):
+    """PURE: raise `flow` to `floor` (never above `cap`). Returns (flow, changed)."""
+    if flow is None or floor is None:
+        return flow, False
+    target = round(min(max(flow, floor), cap), 1)
+    return target, target != flow
+
+
 def planner_flow_drop(flow, last_cmd, running, max_drop, land_below=None, land_step=None, land_floor=None):
     """PURE: the planner's flow target falls by at most `max_drop` C per cycle below the PREVIOUS
     command while the heat pump runs (rising is immediate).
@@ -485,6 +521,27 @@ def start_kick_flow(flow, running, water, gap, cap):
     return need, f"start-duw: {flow} -> {need}°C (water nu {water}°C + {gap:g}, WP start anders niet)"
 
 
+def stop_guard_flow(flow, running, water, margin, max_above, cap):
+    """PURE: keep the target just above the water while the planner wants the heat pump to RUN, so the
+    P60 never sees "target reached" and does not stop itself (each stop = ~60 min restart lockout).
+
+    On mild days the house needs less than the P60's minimum modulation (~2.5-3 kW): the water climbs
+    above the planner's target and the P60 stops (2026-11-27 16:20 target 44.1 / water 46.6, 2026-12-01
+    05:40 target 38.7 / water 40.6). The guard raises the target to water + margin instead: the P60 keeps
+    running at its minimum and the extra heat shows up as a slightly warmer room, which the next plan
+    takes into account (or it stops the heat pump on purpose, at a moment of its choosing).
+
+    Water follows target, so this feeds a measurement back into the command: bounded to `max_above` K
+    over the planner's own target and to the flow cap, so it cannot ratchet. Only while running (before
+    a start, start_kick_flow handles the vessel water). Returns (flow, explanation or None)."""
+    if flow is None or not running or water is None or max_above <= 0:
+        return flow, None
+    need = round(min(water + margin, flow + max_above, cap), 1)
+    if need <= flow:
+        return flow, None
+    return need, f"stop-bewaker: {flow} -> {need}°C (water {water}°C + {margin:g}, max +{max_above:g} K boven plan)"
+
+
 def live_water():
     """The higher of flow and return from the latest OTThing message (~5 s old), or None."""
     vals = [v for v in (_otev_prev.get("flow"), _otev_prev.get("ret")) if isinstance(v, (int, float))]
@@ -600,6 +657,16 @@ def build_cfg():
         "softstart_rate_cold": float(os.environ.get("WP_SOFTSTART_RATE_COLD", "5")),
         "softstart_cold_lo":   float(os.environ.get("WP_SOFTSTART_COLD_LO", "1.8")),
         "softstart_cold_hi":   float(os.environ.get("WP_SOFTSTART_COLD_HI", "2.4")),
+        # warm radiators (2026-12-01, see warm_flow_floor): flow target >= WP_WARM_FLOW from FROM to
+        # UNTIL, then fading over RAMP_MIN minutes. 0 = off.
+        "warm_flow":     float(os.environ.get("WP_WARM_FLOW", "0")),
+        "warm_from":     os.environ.get("WP_WARM_FROM", "09:00"),
+        "warm_until":    os.environ.get("WP_WARM_UNTIL", "17:00"),
+        "warm_ramp_min": float(os.environ.get("WP_WARM_RAMP_MIN", "120")),
+        # stop guard (2026-12-01, see stop_guard_flow): off | shadow (log only) | live
+        "stop_guard":           os.environ.get("WP_STOP_GUARD", "off").strip().lower(),
+        "stop_guard_margin":    float(os.environ.get("WP_STOP_GUARD_MARGIN", "0.5")),
+        "stop_guard_max_above": float(os.environ.get("WP_STOP_GUARD_MAX_ABOVE", "3")),
         # after a defrost the same ramp from the water (defrost_soft_flow); 0 = off
         "defrost_soft":  os.environ.get("WP_DEFROST_SOFTSTART", "1").strip() not in ("0", "", "false", "no"),
         # during a bump the same ramp, from our previous command (bump_soft_flow); 0 = off
@@ -2108,6 +2175,12 @@ def main():
             flow, heat_state["flow"] = flow_raw, None   # after a stop the brake starts afresh
         if flow != flow_raw:
             dbg("CTRL", f"aanvoer-rem: {flow_raw} -> {flow}°C (max -{cfg['flow_max_drop']}°C/cyclus)")
+        if heat:
+            wfloor, wwhy = warm_flow_floor(cfg, now)
+            flow0 = flow
+            flow, changed = apply_warm_floor(flow, wfloor, rules_cap)
+            if changed:
+                dbg("CTRL", f"{wwhy}: {flow0} -> {flow}°C")
         sp_cmd, planned = sp, None
         if cfg["planner"] in ("shadow", "live"):
             planned = plan_cycle(cfg, now, room, ovr_state)
@@ -2115,6 +2188,12 @@ def main():
                 if planned is not None:
                     heat, flow, sp_cmd = planned["heat"], planned["flow"], planned["room_sp"]
                     if heat:
+                        # warm radiators first; the restart/defrost ramps below may still lower it
+                        wfloor, wwhy = warm_flow_floor(cfg, now)
+                        flow0 = flow
+                        flow, changed = apply_warm_floor(flow, wfloor, planned.get("flow_cap", cfg["flow_cap"]))
+                        if changed:
+                            dbg("PLAN", f"{wwhy}: {flow0} -> {flow}°C")
                         tmin_now = planned.get("tmin_now")
                         below_floor = tmin_now is not None and room is not None and room < tmin_now
                         # all three ramps below climb faster in frost (no overshoot risk there)
@@ -2146,6 +2225,16 @@ def main():
                                                     cfg["softstart_gap"], planned.get("flow_cap", cfg["flow_cap"]))
                         if why:
                             dbg("PLAN", why)
+                        if cfg["stop_guard"] in ("shadow", "live"):
+                            gflow, why = stop_guard_flow(flow, planned["running"], water,
+                                                         cfg["stop_guard_margin"], cfg["stop_guard_max_above"],
+                                                         planned.get("flow_cap", cfg["flow_cap"]))
+                            if why:
+                                if cfg["stop_guard"] == "live":
+                                    flow = gflow
+                                    dbg("PLAN", why)
+                                else:
+                                    dbg("PLAN", f"[SCHADUW stop-bewaker] zou: {why}")
                     heat_state["heat"] = heat            # the rules resume from the real state on fallback
                     heat_state["flow"] = flow
                 else:

@@ -1637,6 +1637,72 @@ class TestRampRate(unittest.TestCase):
         self.assertEqual(wp.ramp_rate(self.cfg, -3.0, 21.8, params={"house": {}}), (2.0, None))
 
 
+class TestWarmFlowFloor(unittest.TestCase):
+    """Warm radiators (2026-12-01): flow >= WP_WARM_FLOW 09:00-17:00, fading to flow_min by 19:00;
+    the low-and-slow plan had 32-36 C water late afternoon, room fine but radiators lukewarm."""
+
+    def setUp(self):
+        self.cfg = dict(wp.build_cfg(), flow_min=30.0, warm_flow=38.0, warm_from="09:00",
+                        warm_until="17:00", warm_ramp_min=120.0)
+
+    def floor(self, h, m=0, **over):
+        return wp.warm_flow_floor(dict(self.cfg, **over), datetime(2026, 12, 1, h, m))
+
+    def test_full_floor_inside_the_window(self):
+        for h, m in ((9, 0), (13, 30), (16, 59)):
+            f, why = self.floor(h, m)
+            self.assertEqual(f, 38.0, (h, m))
+            self.assertIn("warme radiatoren", why)
+
+    def test_fades_linearly_after_until(self):
+        self.assertEqual(self.floor(17, 0)[0], 38.0)     # start of the fade = full level
+        self.assertEqual(self.floor(18, 0)[0], 34.0)     # halfway: 30 + 0.5 * 8
+        self.assertEqual(self.floor(18, 45)[0], 31.0)    # 30 + 0.125 * 8
+        self.assertEqual(self.floor(19, 0), (None, None))
+
+    def test_outside_window_or_off_gives_nothing(self):
+        self.assertEqual(self.floor(8, 59), (None, None))
+        self.assertEqual(self.floor(23, 0), (None, None))
+        self.assertEqual(self.floor(12, 0, warm_flow=0.0), (None, None))
+        self.assertEqual(self.floor(17, 30, warm_ramp_min=0.0), (None, None))   # no fade = hard stop
+
+    def test_apply_only_raises_and_respects_the_cap(self):
+        self.assertEqual(wp.apply_warm_floor(33.0, 38.0, 46.0), (38.0, True))
+        self.assertEqual(wp.apply_warm_floor(42.0, 38.0, 46.0), (42.0, False))   # already warmer
+        self.assertEqual(wp.apply_warm_floor(33.0, 38.0, 36.0), (36.0, True))    # cap wins
+        self.assertEqual(wp.apply_warm_floor(33.0, None, 46.0), (33.0, False))
+        self.assertEqual(wp.apply_warm_floor(None, 38.0, 46.0), (None, False))
+
+
+class TestStopGuard(unittest.TestCase):
+    """Stop guard (2026-12-01, shadow first): while the planner wants the heat pump running, the
+    target stays just above the water so the P60 does not stop itself (each stop = 60 min lockout)."""
+
+    def g(self, flow, water, running=True, margin=0.5, max_above=3.0, cap=46.0):
+        return wp.stop_guard_flow(flow, running, water, margin, max_above, cap)
+
+    def test_raises_target_above_the_water_like_this_morning(self):
+        # 2026-12-01 05:40: target 38.7, water 40.6 -> the P60 stopped; the guard would ask 41.1
+        flow, why = self.g(38.7, 40.6)
+        self.assertEqual(flow, 41.1)
+        self.assertIn("stop-bewaker", why)
+
+    def test_bounded_over_the_plan_and_by_the_cap(self):
+        self.assertEqual(self.g(38.0, 45.0)[0], 41.0)                 # plan + 3 K, no ratchet
+        self.assertEqual(self.g(44.0, 46.0, cap=45.0)[0], 45.0)       # flow cap wins
+
+    def test_does_nothing_when_not_needed(self):
+        self.assertEqual(self.g(42.0, 40.0), (42.0, None))            # water well below target
+        self.assertEqual(self.g(40.0, 39.5), (40.0, None))            # water + margin == target
+        self.assertEqual(self.g(38.0, 41.0, running=False), (38.0, None))   # not running: start kick's job
+        self.assertEqual(self.g(38.0, None), (38.0, None))
+        self.assertEqual(self.g(None, 41.0), (None, None))
+        self.assertEqual(self.g(38.0, 41.0, max_above=0.0), (38.0, None))   # off
+
+    def test_config_defaults_off(self):
+        self.assertEqual(wp.build_cfg()["stop_guard"], "off")
+
+
 class TestZoneSensors(unittest.TestCase):
     """Landing + attic sensors (2026-11-26): logging only, own columns, stale/missing -> NULL."""
 
