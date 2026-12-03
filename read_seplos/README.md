@@ -98,7 +98,7 @@ Thresholds are defined in `common/battery_constants.py` and shared with `control
 
 **Discharge allowed in the cold** — LFP discharge at low temperature is safe down to about −20 °C. No discharge limit is applied for cold, only for heat.
 
-**STANDBY interaction** — when `read_growatt` sets STANDBY mode, it explicitly zeros both 0x1366 and 0x1367. `read_seplos` continues running independently. When `read_growatt` exits STANDBY, it calls `reset_bms_limits(60 A)` to restore the physical limits, after which `read_seplos` takes over dynamic management again.
+**STANDBY interaction** — `read_seplos` is the sole writer of 0x1366/0x1367, but it does not decide the standby: `control_growatt` does, and writes its decision every loop to `bms_command` (one row: standby 0/1, source, updated_at). Every 30 s `read_seplos` reads that row and holds both limits at 0 A while it says standby (except below `SOC_LOW_STOP`). A row older than `BMS_CMD_MAX_AGE_S` (600 s) or a missing one means no standby: the normal limits apply and the tapers above still protect. Until 2026-12-03 `read_seplos` read `battery_schedule` itself, so a STANDBY in the optimizer's plan blocked a manual CHARGE with `control_source = FILE` in `sph5k.conf` (charge limit stuck at 0 A).
 
 ## Configuration
 

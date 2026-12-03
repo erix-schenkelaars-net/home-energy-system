@@ -1272,5 +1272,34 @@ class TestPlanStale(unittest.TestCase):
     def test_fresh_again_clears(self):
         self.assertEqual(ctrl.plan_stale_step(self.now - timedelta(minutes=5), self.now, True)[1], "clear")
 
+
+class TestBmsStandbyCommand(unittest.TestCase):
+    """control_growatt decides the BMS standby (2026-12-03): FILE or DB, after the locks."""
+
+    def test_standby_command_holds_the_battery(self):
+        self.assertTrue(ctrl.bms_standby_wanted(make_control_command(mode=ctrl.RunMode.STANDBY), False))
+
+    def test_charge_and_discharge_leave_it_free(self):
+        self.assertFalse(ctrl.bms_standby_wanted(make_control_command(mode=ctrl.RunMode.CHARGE), False))
+        self.assertFalse(ctrl.bms_standby_wanted(make_control_command(mode=ctrl.RunMode.DISCHARGE), False))
+
+    def test_load_first_is_not_a_standby(self):
+        cmd = make_control_command(mode=ctrl.RunMode.STANDBY, priority=ctrl.Priority.LOAD_FIRST)
+        self.assertFalse(ctrl.bms_standby_wanted(cmd, False))
+
+    def test_soc_latch_means_standby_even_on_a_charge(self):
+        self.assertTrue(ctrl.bms_standby_wanted(make_control_command(mode=ctrl.RunMode.CHARGE), True))
+
+    def test_store_writes_one_row_and_never_raises(self):
+        db = MagicMock()
+        with patch.object(ctrl.mysql.connector, "connect", return_value=db):
+            ctrl.store_bms_command(True, "FILE")
+        sqls = [c.args[0] for c in db.cursor.return_value.execute.call_args_list]
+        self.assertTrue(any("REPLACE INTO bms_command" in q for q in sqls))
+        self.assertEqual(db.cursor.return_value.execute.call_args_list[-1].args[1], (1, "FILE"))
+        with patch.object(ctrl.mysql.connector, "connect", side_effect=Exception("db down")), \
+                patch.object(ctrl, "dbg"):
+            ctrl.store_bms_command(False, "DB:STANDBY")      # must not raise
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

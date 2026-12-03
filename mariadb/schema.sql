@@ -739,6 +739,20 @@ CREATE TABLE IF NOT EXISTS `calibration_log` (
     INDEX (`session_id`), INDEX (`ts`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- bms_command — the BMS standby decision (1 row, id=1), written by control_growatt every loop,
+-- executed by read_seplos. A standby needs the Seplos PCS limits (0x1366/0x1367) at 0 A; read_seplos
+-- is the sole user of the RS485 bus so it writes them, but control_growatt decides, because it knows
+-- whether sph5k.conf (control_source=FILE) or the optimizer's plan is in charge and has applied its
+-- SoC locks. read_seplos treats a row older than 600 s as "no standby" (normal limits, tapers still
+-- protect). Added 2026-12-03: before, read_seplos read battery_schedule itself and a STANDBY in the
+-- plan blocked a manual CHARGE in the file.
+CREATE TABLE IF NOT EXISTS bms_command (
+    `id`         TINYINT     NOT NULL PRIMARY KEY,   -- always 1
+    `standby`    TINYINT(1)  NOT NULL,               -- 1 = hold BMS limits at 0 A
+    `source`     VARCHAR(60) DEFAULT NULL,           -- e.g. FILE, DB:STANDBY, SOC-lock
+    `updated_at` DATETIME    NOT NULL                -- refreshed every control_growatt loop
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 -- battery_soc_floor — adaptive LP SoC floor (1 row, id=1).
 -- battery_optimizer ratchets floor_pct up (step SOC_FLOOR_STEP_PCT, cap SOC_FLOOR_CAP_PCT, at
 -- most ~1 step per SOC_FLOOR_MIN_INTERVAL_H) when a vmin/vdelta taper fires near the bottom

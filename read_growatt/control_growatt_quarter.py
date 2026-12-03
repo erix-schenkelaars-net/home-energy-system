@@ -1664,6 +1664,52 @@ def store_control_action(action: str) -> None:
         dbg(1, "DB", f"control_action write failed: {e}")
 
 
+# ---------------------------------------------------------------------------
+# BMS standby command (read by read_seplos)
+# ---------------------------------------------------------------------------
+# A standby needs the Seplos BMS PCS limits at 0 A as well (the SPH5000 alone does not hold the
+# battery still). read_seplos is the sole user of the RS485 bus, so it writes those registers, but
+# THIS process decides: it knows whether sph5k.conf (control_source=FILE) or the optimizer's plan
+# (DB) is in charge, and it has applied the SoC locks and guards. The decision goes into one row,
+# bms_command id=1; read_seplos only executes it and treats a stale row as "no standby".
+# (Until 2026-12-03 read_seplos read battery_schedule itself, so a STANDBY in the plan blocked a
+# manual CHARGE in the file: the BMS charge limit stayed 0 A.)
+_bms_table_ok = False
+
+
+def bms_standby_wanted(cmd, soc_schedule_lock: bool) -> bool:
+    """PURE: must the battery be held still (BMS limits 0 A)? True for a standby command and for the
+    SoC latch (target reached -> standby). LOAD_FIRST is not a standby: it drains passively."""
+    if soc_schedule_lock:
+        return True
+    return cmd.priority != Priority.LOAD_FIRST and cmd.mode == RunMode.STANDBY
+
+
+def store_bms_command(standby: bool, source: str) -> None:
+    """Write the standby decision to bms_command (one row, id=1, with a fresh timestamp every loop).
+    Fails silently: control must never break on a DB error; read_seplos then sees a stale row."""
+    global _bms_table_ok
+    try:
+        db = mysql.connector.connect(host=DB_HOST, user=DB_USER, passwd=DB_PASSWD,
+                                     db=DB_NAME, ssl_disabled=True, connection_timeout=5)
+        cur = db.cursor()
+        if not _bms_table_ok:
+            cur.execute("""CREATE TABLE IF NOT EXISTS bms_command (
+                               id         TINYINT     NOT NULL PRIMARY KEY,
+                               standby    TINYINT(1)  NOT NULL,
+                               source     VARCHAR(60) DEFAULT NULL,
+                               updated_at DATETIME    NOT NULL
+                           )""")
+            _bms_table_ok = True
+        cur.execute("REPLACE INTO bms_command (id, standby, source, updated_at) VALUES (1, %s, %s, NOW())",
+                    (1 if standby else 0, (source or "")[:60]))
+        db.commit()
+        cur.close()
+        db.close()
+    except Exception as e:
+        dbg(1, "DB", f"bms_command write failed: {e}")
+
+
 def dbg_controller_state(cmd, soc):
 
     try:
@@ -1726,6 +1772,7 @@ def main_loop():
     _last_cfg          = None
     _active_cmd        = None
     _last_db_created_at = None   # tracks last seen optimizer run timestamp
+    _last_bms_cmd       = None   # (standby, source) last sent to read_seplos, for logging on change
     _pv_panels_on      = True    # assumed ON at startup; avoids unnecessary switch on first tick
     _pv_soc_curtail    = False   # SoC-based curtailment latch (True = panels OFF due to SoC)
     _pv_fault_since    = None    # datetime: when one PV string was first seen dead
@@ -2080,6 +2127,17 @@ def main_loop():
                 and soc_latch_condition(active_run, soc_glob)):
             dbg(1, "CONF", f"SOC target reached ({soc_glob}%)")
             soc_schedule_lock = True
+
+        # --------------------------------------------------
+        # Tell read_seplos whether the BMS limits must be held at 0 A (it executes, we decide)
+        # --------------------------------------------------
+        _bms_standby = bms_standby_wanted(final_cmd, soc_schedule_lock)
+        _bms_source  = ("SOC-lock" if soc_schedule_lock
+                        else (final_cmd.source_name or ("FILE" if cfg.control_source == "FILE" else "BASE")))
+        if (_bms_standby, _bms_source) != _last_bms_cmd:
+            dbg(1, "SPH", f"BMS command -> {'STANDBY (0 A)' if _bms_standby else 'free'}  [{_bms_source}]")
+            _last_bms_cmd = (_bms_standby, _bms_source)
+        store_bms_command(_bms_standby, _bms_source)
 
         # --------------------------------------------------
         # SOC lock overrides everything

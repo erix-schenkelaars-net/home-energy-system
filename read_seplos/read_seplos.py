@@ -832,28 +832,40 @@ def update_db(**v):
         dbg(1, DEBUG_DB, "DB", f"⛔ problem with database: {str(e)}")
 
 
-# ---------------- LP ACTION ----------------
-def _get_current_lp_action() -> str | None:
-    """Return the current LP action from battery_schedule, or None on error."""
+# ---------------- BMS COMMAND (decided by control_growatt) ----------------
+# A standby holds the BMS PCS limits at 0 A. control_growatt decides it (it knows whether sph5k.conf
+# or the optimizer's plan is in charge, and has applied its SoC locks) and writes bms_command id=1
+# every loop; this process only executes it, being the sole user of the RS485 bus. A row older than
+# BMS_CMD_MAX_AGE_S (control_growatt loops every 1-3 min) or a missing one means "no standby": the
+# normal limits apply and the tapers in calculate_dynamic_limits still protect the cells.
+# (Until 2026-12-03 this read battery_schedule itself, so a STANDBY in the plan blocked a manual
+# CHARGE with control_source=FILE.)
+BMS_CMD_MAX_AGE_S = 600
+
+
+def standby_from_command(row, max_age_s=BMS_CMD_MAX_AGE_S):
+    """PURE: bms_command row (standby, source, age_s) or None -> (standby?, reason text)."""
+    if not row:
+        return False, "geen bms_command"
+    standby, source, age = row
+    if age is None or age > max_age_s:
+        return False, f"bms_command verouderd ({age}s)"
+    return bool(standby), f"{source or '?'} ({age}s)"
+
+
+def _read_bms_command():
+    """(standby, source, age_s) from bms_command id=1, or None on error/missing."""
     try:
-        now     = datetime.now()
-        slot_dt = now.replace(minute=(now.minute // 15) * 15,
-                              second=0, microsecond=0)
-        db  = mysql.connector.connect(
-            host=DB_HOST, user=DB_USER, passwd=DB_PASSWD,
-            db=DB_NAME, connection_timeout=3
-        )
+        db  = mysql.connector.connect(host=DB_HOST, user=DB_USER, passwd=DB_PASSWD,
+                                      db=DB_NAME, connection_timeout=3)
         cur = db.cursor()
-        cur.execute(
-            "SELECT action FROM battery_schedule "
-            "WHERE slot_dt=%s ORDER BY created_at DESC LIMIT 1",
-            (slot_dt,)
-        )
+        cur.execute("SELECT standby, source, TIMESTAMPDIFF(SECOND, updated_at, NOW()) "
+                    "FROM bms_command WHERE id=1")
         row = cur.fetchone()
         db.close()
-        return row[0] if row else None
+        return row
     except Exception as exc:
-        dbg(1, DEBUG_MAIN, "MAIN", f"LP action query failed: {exc}")
+        dbg(2, DEBUG_MAIN, "MAIN", f"bms_command query failed: {exc}")
         return None
 
 
@@ -903,9 +915,10 @@ def main():
         last_discharge_limit = None
         last_charge_write_ts = 0.0
         last_discharge_write_ts = 0.0
-        lp_action            = None   # cached LP action from battery_schedule
-        lp_action_ts         = 0.0    # timestamp of last DB query
-        LP_ACTION_INTERVAL   = 30.0   # seconds between battery_schedule queries
+        bms_standby          = False  # cached standby command from control_growatt (bms_command)
+        bms_reason           = None   # its source/age text, logged on change
+        bms_cmd_ts           = 0.0    # timestamp of last DB query
+        BMS_CMD_INTERVAL     = 30.0   # seconds between bms_command queries
         last_vdelta_taper_active = False
         last_vmin_taper_active   = False
         vmin_alerted             = False   # the vmin-taper push was sent for the current taper event
@@ -1059,15 +1072,17 @@ def main():
                 tmin
             )
 
-            # Refresh LP action cache every 30s
+            # Refresh the standby command (decided by control_growatt) every 30 s
             now_ts = time.time()
-            if now_ts - lp_action_ts > LP_ACTION_INTERVAL:
-                lp_action    = _get_current_lp_action()
-                lp_action_ts = now_ts
+            if now_ts - bms_cmd_ts > BMS_CMD_INTERVAL:
+                new_standby, new_reason = standby_from_command(_read_bms_command())
+                if new_standby != bms_standby or (bms_reason or "").split(" (")[0] != new_reason.split(" (")[0]:
+                    dbg(1, DEBUG_MAIN, "MAIN", f"BMS command: {'STANDBY (0 A)' if new_standby else 'free'} [{new_reason}]")
+                bms_standby, bms_reason, bms_cmd_ts = new_standby, new_reason, now_ts
 
-            # STANDBY: override BMS limits to 0A — sole writer for BMS registers.
-            # Skip override if SOC is critically low (emergency discharge protection).
-            if lp_action == 'STANDBY' and soc > SOC_LOW_STOP:
+            # STANDBY: override BMS limits to 0A — sole writer for BMS registers, on control_growatt's
+            # command. Skip override if SOC is critically low (emergency discharge protection).
+            if bms_standby and soc > SOC_LOW_STOP:
                 charge_limit    = 0
                 discharge_limit = 0
 

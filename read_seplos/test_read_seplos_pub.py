@@ -526,5 +526,26 @@ class TestReadFrames(unittest.TestCase):
         with patch.object(mod, "modbus_read", side_effect=[[1] * 18, None]):
             self.assertIsNone(mod.read_frames(MagicMock()))
 
+
+# ---------------------------------------------------------------------------
+# BMS standby command: control_growatt decides, read_seplos executes (2026-12-03)
+# ---------------------------------------------------------------------------
+class TestStandbyFromCommand(unittest.TestCase):
+
+    def test_fresh_standby_is_executed(self):
+        self.assertEqual(mod.standby_from_command((1, "DB:STANDBY", 40))[0], True)
+
+    def test_fresh_free_is_executed(self):
+        # FILE CHARGE while the plan says STANDBY: control_growatt sends free -> no 0 A
+        self.assertEqual(mod.standby_from_command((0, "FILE", 40))[0], False)
+
+    def test_stale_or_missing_means_no_standby(self):
+        self.assertFalse(mod.standby_from_command((1, "DB:STANDBY", mod.BMS_CMD_MAX_AGE_S + 1))[0])
+        self.assertFalse(mod.standby_from_command((1, "DB:STANDBY", None))[0])
+        self.assertFalse(mod.standby_from_command(None)[0])
+
+    def test_no_longer_reads_the_plan(self):
+        self.assertFalse(hasattr(mod, "_get_current_lp_action"))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

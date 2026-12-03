@@ -41,11 +41,11 @@ Every 60 s:
 
 | Schedule action | Growatt registers | Seplos BMS |
 |-----------------|------------------|------------|
-| `LOAD_FIRST` | Priority = 0 (Load First), power = 0 | limits reset to 60 A |
-| `BATTERY_FIRST+CHARGE` | Priority = 1 (Battery First), AC charge enable = 1, power = charge_kw % | limits reset |
-| `BATTERY_FIRST+PV_CHARGE` | Priority = 1, AC charge enable = **0**, power = 100 % | limits reset |
-| `BATTERY_FIRST+DISCHARGE` | Priority = 1, power = −100 % | limits reset |
-| `STANDBY` | Priority = 0, power = 1 % (hold), AC charge = 0 | **both limits zeroed** |
+| `LOAD_FIRST` | Priority = 0 (Load First), power = 0 | free (read_seplos tapers) |
+| `BATTERY_FIRST+CHARGE` | Priority = 1 (Battery First), AC charge enable = 1, power = charge_kw % | free (read_seplos tapers) |
+| `BATTERY_FIRST+PV_CHARGE` | Priority = 1, AC charge enable = **0**, power = 100 % | free (read_seplos tapers) |
+| `BATTERY_FIRST+DISCHARGE` | Priority = 1, power = −100 % | free (read_seplos tapers) |
+| `STANDBY` | Priority = 0, power = 1 % (hold), AC charge = 0 | **both limits 0 A** (via `bms_command`) |
 
 The 1 % "remote hold" power in STANDBY prevents the inverter from falling back to LOAD_FIRST autonomously.
 
@@ -100,10 +100,9 @@ Separate from the emergency guards: when a CHARGE or PV_CHARGE action is active 
 
 ## Why it is the way it is
 
-**Separate current-limit write to Seplos** — the Growatt's own charge-power register controls AC input, but the Seplos BMS independently enforces its own current limits. Zeroing BMS limits in STANDBY is necessary because the inverter can still trickle-charge via PV even in STANDBY mode; zeroing the BMS limit makes that physically impossible.
+**BMS limits at 0 A in STANDBY, decided here, written by read_seplos** — the Growatt's own charge-power register controls AC input, but the Seplos BMS independently enforces its own current limits. Zeroing them in STANDBY is necessary because the inverter can still trickle-charge via PV in STANDBY mode. `read_seplos` is the only user of the RS485 bus (since 2026-06-29), so it writes the registers, but this process decides: after the guards and SoC locks it writes `bms_command` (standby 0/1 + source) every loop, from whichever source is in charge — `sph5k.conf` with `control_source = FILE`, otherwise the optimizer's plan. The SoC latch (target reached) also counts as standby; LOAD_FIRST does not. Until 2026-12-03 `read_seplos` read the plan itself, so with `control_source = FILE` a CHARGE in the file was blocked whenever the plan said STANDBY.
 
 **STANDBY vs LOAD_FIRST distinction** — STANDBY zeros both the Growatt remote-power register and the Seplos limits, making the battery truly passive. LOAD_FIRST lets the inverter autonomously use PV and battery to cover load without grid import. Both are needed: STANDBY for price periods where even passive discharge is undesirable (e.g. when waiting for a cheap grid window), LOAD_FIRST for normal daytime operation.
 
 **`safe_pv_switch` with 20 s delays** — the SPH5000's DC bus needs time to discharge before the contactors open. Switching contactors under live DC voltage causes arcing and contactor damage. The 20 s wait after inverter-off ensures the bus is safe.
 
-**`reset_bms_limits` on exit from STANDBY** — after zeroing the BMS limits, the BMS stays at 0 A until explicitly reset. This guard ensures limits are restored when transitioning to any non-STANDBY action.
