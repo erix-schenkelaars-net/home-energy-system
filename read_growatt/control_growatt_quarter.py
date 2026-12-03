@@ -580,7 +580,7 @@ def sleep_with_sph_burst(client, seconds):
     REG_Battery_voltage every ~2 s and log 'SPH-BURST' -- read only, no inverter writes, no control.
     Records the SPH pack voltage during a Seplos taper, next to the read_seplos BURST (to compare by
     timestamp in the logs). (NB 2026-11-09: 31214 tracks the BMS value, so it is not independent; the
-    BURST_EXTRA_VOLTS registers are logged next to it to find one that is.) Capped against a stuck latch. Best effort: must never break the inverter loop."""
+    BURST_EXTRA_VOLTS registers are logged next to it to find one that is.) Bounded by the sleep itself and capped against a stuck latch. Best effort: must never break the inverter loop."""
     end = time.time() + seconds
     while time.time() < end:
         try:
@@ -588,7 +588,10 @@ def sleep_with_sph_burst(client, seconds):
         except Exception:
             active = False
         if active:
-            burst_end = time.time() + SPH_BURST_CAP_S
+            # Never past the end of this sleep: the burst samples within the loop's own interval.
+            # (Until 2026-12-03 it ran up to SPH_BURST_CAP_S regardless, so every loop took ~3 min
+            # while the vdelta_taper latch was set, and a sph5k.conf change took that long to apply.)
+            burst_end = min(end, time.time() + SPH_BURST_CAP_S)
             while time.time() < burst_end:
                 try:
                     if not alert_active('vdelta_taper'):

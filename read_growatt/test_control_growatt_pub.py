@@ -1301,5 +1301,31 @@ class TestBmsStandbyCommand(unittest.TestCase):
                 patch.object(ctrl, "dbg"):
             ctrl.store_bms_command(False, "DB:STANDBY")      # must not raise
 
+
+class TestSleepWithSphBurst(unittest.TestCase):
+    """The burst must not stretch the loop past its sleep (2026-12-03: loops took ~3 min)."""
+
+    def test_burst_ends_with_the_sleep(self):
+        clock = {"t": 1000.0}
+        def fake_time():
+            return clock["t"]
+        def fake_sleep(s):
+            clock["t"] += s
+        with patch.object(ctrl.time, "time", side_effect=fake_time), \
+                patch.object(ctrl, "sleep", side_effect=fake_sleep), \
+                patch.object(ctrl, "alert_active", return_value=True), \
+                patch.object(ctrl, "read_register", return_value=50.2), \
+                patch.object(ctrl, "dbg"):
+            ctrl.sleep_with_sph_burst(MagicMock(), 60)
+        self.assertLess(clock["t"] - 1000.0, 60 + ctrl.SPH_BURST_SAMPLE_S + 0.01)
+
+    def test_no_burst_sleeps_the_interval(self):
+        clock = {"t": 0.0}
+        with patch.object(ctrl.time, "time", side_effect=lambda: clock["t"]), \
+                patch.object(ctrl, "sleep", side_effect=lambda s: clock.__setitem__("t", clock["t"] + s)), \
+                patch.object(ctrl, "alert_active", return_value=False):
+            ctrl.sleep_with_sph_burst(MagicMock(), 60)
+        self.assertAlmostEqual(clock["t"], 60, delta=0.01)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
