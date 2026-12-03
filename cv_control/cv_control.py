@@ -18,6 +18,11 @@ Switch 1:
   - anti-seize: when the boiler pump has not run for CV_ANTISEIZE_DAYS, switch ON and keep it on until
     the pump has drawn more than CV_FORCED_END_W for CV_FORCED_END_MIN, or for at most CV_FORCED_MAX_H.
   - record the pump's last run: any poll with power above CV_PUMP_RAN_W.
+  - comfort monitor: the boiler's own hot-water comfort mode keeps its heat exchanger warm on gas,
+    which is a waste here because the buffer supplies the hot water. It shows as short bursts
+    (1-2 min at ~100 W, pump + fan + ignition) at a steady 20-40 min rhythm, day and night; a tap
+    gives longer or irregular bursts. A steady rhythm of short bursts -> alert 'cv_comfort'
+    (alert_latch: HA push + red CV-Ketel tile on the website). Watch only, it switches nothing.
 
 Relays (was the HA "WP priority controller" + dashboard toggle/slider):
   - CV_FORCE_GAS=1: L1 ON, L2 OFF -- heating on gas regardless of the room.
@@ -46,6 +51,8 @@ from datetime import datetime, timedelta
 import mysql.connector
 import paho.mqtt.client as mqtt
 
+from common.battery_alert import alert_trigger, alert_clear, alert_active   # alert_latch + HA push
+
 # ---------------------------------------------------------------------------
 # configuration (../.env)
 # ---------------------------------------------------------------------------
@@ -72,6 +79,14 @@ def build_cfg():
         "forced_end_w":    float(os.environ.get("CV_FORCED_END_W", "60")),
         "forced_end_min":  float(os.environ.get("CV_FORCED_END_MIN", "4")),
         "forced_max_h":    float(os.environ.get("CV_FORCED_MAX_H", "36")),
+        # comfort monitor (alert only)
+        "comfort_alert":   _flag("CV_COMFORT_ALERT", "1"),
+        "comfort_w":       float(os.environ.get("CV_COMFORT_W", "40")),
+        "comfort_burst_max_min": float(os.environ.get("CV_COMFORT_BURST_MAX_MIN", "4")),
+        "comfort_gap_min": float(os.environ.get("CV_COMFORT_GAP_MIN", "12")),
+        "comfort_gap_max": float(os.environ.get("CV_COMFORT_GAP_MAX", "60")),   # longer when the boiler room is warm
+        "comfort_bursts":  int(os.environ.get("CV_COMFORT_BURSTS", "4")),
+        "comfort_clear_min": float(os.environ.get("CV_COMFORT_CLEAR_MIN", "180")),
         # CV-thermostat relays
         "relays":          _flag("CV_RELAYS_ENABLED", "1"),
         "relay_topic":     os.environ.get("CV_RELAY_TOPIC", "zigbee2mqtt/4_relais_switch_for_cv_thermostat"),
@@ -213,6 +228,73 @@ def parse_switch(payload):
     except (TypeError, ValueError):
         power = None
     return on, power
+
+
+COMFORT_KEY = "cv_comfort"
+
+
+def new_comfort_state(active=False):
+    return {"start": None, "last_high": None, "shorts": [], "active": active, "quiet_since": None}
+
+
+def comfort_rhythm(shorts, now, cfg):
+    """PURE: True when the last CV_COMFORT_BURSTS short bursts follow each other at most
+    CV_COMFORT_GAP_MAX apart and the newest is no older than that either."""
+    n, gmax = cfg["comfort_bursts"], cfg["comfort_gap_max"] * 60
+    if len(shorts) < n or (now - shorts[-1]).total_seconds() > gmax:
+        return False
+    last = shorts[-n:]
+    return all((b - a).total_seconds() <= gmax for a, b in zip(last, last[1:]))
+
+
+def comfort_step(now, power_w, cs, cfg):
+    """PURE except for updating `cs`. Feed one switch power reading per cycle.
+    Returns 'trigger', 'clear' or None.
+
+    A burst is a run of polls above CV_COMFORT_W; it counts as short when it lasted less than
+    CV_COMFORT_BURST_MAX_MIN (a shower or a long tap runs longer). A short burst that starts within
+    CV_COMFORT_GAP_MIN of the previous one counted is tap noise and skipped, so a hand wash between
+    two comfort burns does not break the rhythm. Trigger on the rhythm (comfort_rhythm); clear only
+    after the rhythm has been absent for CV_COMFORT_CLEAR_MIN, so a morning of showers that masks the
+    rhythm for a while does not clear and re-trigger the alert."""
+    if power_w is None:
+        return None
+    if power_w > cfg["comfort_w"]:
+        cs["start"] = cs["start"] or now
+        cs["last_high"] = now
+    elif cs["start"] is not None:
+        if (cs["last_high"] - cs["start"]).total_seconds() / 60 < cfg["comfort_burst_max_min"]:
+            if (not cs["shorts"]
+                    or (cs["start"] - cs["shorts"][-1]).total_seconds() >= cfg["comfort_gap_min"] * 60):
+                cs["shorts"].append(cs["start"])
+        cs["start"] = cs["last_high"] = None
+    keep = max(cfg["comfort_bursts"] * cfg["comfort_gap_max"], cfg["comfort_clear_min"]) * 60
+    cs["shorts"] = [t for t in cs["shorts"] if (now - t).total_seconds() <= keep]
+
+    rhythm = comfort_rhythm(cs["shorts"], now, cfg)
+    if not cs["active"]:
+        if rhythm:
+            cs["active"], cs["quiet_since"] = True, None
+            return "trigger"
+        return None
+    if rhythm:
+        cs["quiet_since"] = None
+        return None
+    cs["quiet_since"] = cs["quiet_since"] or now
+    if (now - cs["quiet_since"]).total_seconds() / 60 >= cfg["comfort_clear_min"]:
+        cs["active"], cs["quiet_since"] = False, None
+        return "clear"
+    return None
+
+
+def comfort_message(cs, cfg):
+    """PURE: the user-facing alert text (Dutch)."""
+    last = cs["shorts"][-cfg["comfort_bursts"]:]
+    gaps = [(b - a).total_seconds() / 60 for a, b in zip(last, last[1:])]
+    every = f" elke ~{sum(gaps) / len(gaps):.0f} min" if gaps else ""
+    return (f"CV-ketel staat waarschijnlijk in comfortstand: {len(last)} korte stookbeurten{every} "
+            f"(laatste {last[-1]:%H:%M}). Dat kost gas terwijl het vat het warme water levert; "
+            "zet comfort/warmhouden op de ketel uit.")
 
 
 def t6_if_fresh(row, now, max_age_min):
@@ -398,6 +480,7 @@ HA_ENTITIES = (
     ("sensor", "pump_last_run", "Laatste pomp-run", None, "timestamp"),
     ("sensor", "forced_on_at", "Anti-seize-run gestart", None, "timestamp"),
     ("sensor", "t6", "Vat boven (T6)", "°C", "temperature"),
+    ("binary_sensor", "comfort", "Ketel in comfortstand (gas)", None, None),
     ("binary_sensor", "live", "cv_control live (CV_CONTROL_LIVE)", None, None),
 )
 
@@ -439,6 +522,7 @@ def status_payload(cfg, st, t6, l1, l2, now):
         "boiler_follows": onoff(st.get("released", False)),
         "pump_days": None if last is None else round((now - last).total_seconds() / 86400, 2),
         "antiseize_run": onoff(st.get("forced_run")), "t6": t6, "live": onoff(cfg["live"]),
+        "comfort": onoff(st.get("comfort", {}).get("active")),
         "pump_last_run": None if last is None else last.astimezone().isoformat(timespec="seconds"),
         "forced_on_at": (None if st.get("forced_on_at") is None
                          else st["forced_on_at"].astimezone().isoformat(timespec="seconds")),
@@ -470,6 +554,8 @@ def cycle(cfg, st):
         ok = set_switch(want, cfg)
         line += f" -> switch {'ON' if want else 'OFF'}" + ("" if ok else " (FAILED, retry next cycle)")
     log(("[LIVE] " if cfg["live"] else "[DRY] ") + line)
+    if cfg["comfort_alert"]:
+        cycle_comfort(now, power, cfg, st)
     l1 = l2 = None
     if cfg["relays"]:
         l1, l2 = cycle_relays(cfg, st)
@@ -478,6 +564,19 @@ def cycle(cfg, st):
         msgs = ha_discovery_msgs() + msgs
         st["discovered"] = True
     mqtt_publish_many(msgs, cfg)
+
+
+def cycle_comfort(now, power, cfg, st):
+    cs = st.setdefault("comfort", new_comfort_state())
+    action = comfort_step(now, power, cs, cfg)
+    if action == "trigger":
+        msg = comfort_message(cs, cfg)
+        alert_trigger(COMFORT_KEY, msg)
+        log(f"[COMFORT] MELDING: {msg}")
+    elif action == "clear":
+        msg = f"CV-ketel: geen comfort-ritme meer sinds {cfg['comfort_clear_min']:g} min"
+        alert_clear(COMFORT_KEY, msg)
+        log(f"[COMFORT] {msg}")
 
 
 def cycle_relays(cfg, st):
@@ -502,11 +601,17 @@ def cycle_relays(cfg, st):
 def main():
     cfg = build_cfg()
     st = load_state()
+    if cfg["comfort_alert"]:
+        # continue an alert that was already raised before a restart: no duplicate push, and a clear
+        # still follows once the rhythm is gone
+        st["comfort"] = new_comfort_state(active=alert_active(COMFORT_KEY))
     log(f"=== cv_control === live={cfg['live']} deadband={cfg['deadband']} ({cfg['on_below']:g}/"
         f"{cfg['off_above']:g} C, hold {cfg['hold_min']:g} min) antiseize={cfg['antiseize']} "
         f"({cfg['antiseize_days']:g} d) switch='{cfg['switch_topic']}' last_pump_run={st['last_pump_run']}"
         f" forced_run={st['forced_run']} | relays={cfg['relays']} force_gas={cfg['force_gas']}"
-        f" wp_priority={cfg['wp_priority']} floor={cfg['gas_floor']:g}+{cfg['gas_hyst']:g}")
+        f" wp_priority={cfg['wp_priority']} floor={cfg['gas_floor']:g}+{cfg['gas_hyst']:g}"
+        f" | comfort_alert={cfg['comfort_alert']}"
+        + (f" (active={st['comfort']['active']})" if cfg["comfort_alert"] else ""))
     while True:
         try:
             cycle(cfg, st)

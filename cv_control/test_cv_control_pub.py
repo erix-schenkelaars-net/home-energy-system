@@ -13,8 +13,9 @@ for _m in ("mysql", "mysql.connector", "paho", "paho.mqtt", "paho.mqtt.client"):
     sys.modules.setdefault(_m, MagicMock())
 
 _here = str(Path(__file__).resolve().parent)
-if _here not in sys.path:
-    sys.path.insert(0, _here)
+for _p in (_here, str(Path(_here).parent)):          # cv_control/ and the repo root (common/)
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import cv_control as cv
 
@@ -236,6 +237,84 @@ class TestHaStatus(unittest.TestCase):
         self.assertEqual(__import__("json").loads(cv.status_payload(cfg(), st, None, True, False, T0))["gas_state"],
                          "CV geforceerd aan (gas)")
 
+
+
+def feed_power(cs, bursts, c, start=T0, minutes=None, base=6.0):
+    """Feed one power reading per minute. bursts = [(start_min, length_min)] at ~100 W."""
+    high = {m for b, n in bursts for m in range(b, b + n)}
+    end = minutes if minutes is not None else max(b + n for b, n in bursts) + 2
+    actions = []
+    for m in range(end):
+        a = cv.comfort_step(start + timedelta(minutes=m), 100.0 if m in high else base, cs, c)
+        if a:
+            actions.append((m, a))
+    return actions
+
+
+class TestComfortMonitor(unittest.TestCase):
+
+    def test_steady_short_bursts_trigger_on_the_fourth(self):
+        cs, c = cv.new_comfort_state(), cfg()
+        acts = feed_power(cs, [(0, 2), (20, 2), (40, 2), (60, 2)], c)
+        self.assertEqual(acts, [(62, "trigger")])        # counted when the 4th burst has ended
+        self.assertTrue(cs["active"])
+        self.assertIn("elke ~20 min", cv.comfort_message(cs, c))
+
+    def test_three_bursts_are_not_enough(self):
+        cs = cv.new_comfort_state()
+        self.assertEqual(feed_power(cs, [(0, 2), (20, 2), (40, 2)], cfg()), [])
+
+    def test_showers_do_not_count(self):
+        cs = cv.new_comfort_state()             # long draws, even at a steady rhythm
+        self.assertEqual(feed_power(cs, [(0, 8), (30, 6), (60, 10), (90, 5)], cfg()), [])
+
+    def test_wide_gaps_are_no_rhythm(self):
+        cs = cv.new_comfort_state()             # daytime taps 90 min apart
+        self.assertEqual(feed_power(cs, [(0, 1), (90, 1), (180, 1), (270, 1), (360, 1)], cfg()), [])
+
+    def test_a_hand_wash_between_burns_does_not_break_it(self):
+        cs = cv.new_comfort_state()
+        acts = feed_power(cs, [(0, 2), (20, 2), (25, 1), (40, 2), (60, 2)], cfg())
+        self.assertEqual([a for _, a in acts], ["trigger"])
+
+    def test_clear_only_after_the_quiet_time(self):
+        cs, c = cv.new_comfort_state(), cfg()
+        bursts = [(m, 2) for m in range(0, 100, 20)]
+        acts = feed_power(cs, bursts, c, minutes=82 + 60 + 180 + 5)
+        # rhythm lost 45 min after the last burst (80) -> quiet from 126; clear 180 min later
+        self.assertEqual([a for _, a in acts], ["trigger", "clear"])
+        self.assertEqual(acts[1][0], 141 + 180)     # 60 min still counts; quiet from 141
+        self.assertFalse(cs["active"])
+
+    def test_rhythm_returning_keeps_the_alert_without_a_second_push(self):
+        cs = cv.new_comfort_state()
+        bursts = [(m, 2) for m in range(0, 100, 20)] + [(m, 2) for m in range(220, 320, 20)]
+        acts = feed_power(cs, bursts, cfg())
+        self.assertEqual([a for _, a in acts], ["trigger"])
+
+    def test_unknown_power_changes_nothing(self):
+        cs = cv.new_comfort_state(active=True)
+        self.assertIsNone(cv.comfort_step(T0, None, cs, cfg()))
+        self.assertIsNone(cs["quiet_since"])
+
+    def test_cycle_comfort_raises_the_latch_alert(self):
+        st, c = {}, cfg()
+        with patch.object(cv, "alert_trigger") as trig, patch.object(cv, "alert_clear") as clr, \
+                patch.object(cv, "log"):
+            for m in range(63):
+                p = 100.0 if m % 20 in (0, 1) else 6.0
+                cv.cycle_comfort(T0 + timedelta(minutes=m), p, c, st)
+        trig.assert_called_once()
+        self.assertEqual(trig.call_args[0][0], "cv_comfort")
+        clr.assert_not_called()
+
+    def test_status_payload_reports_comfort(self):
+        import json
+        st = fresh_state()
+        st["comfort"] = cv.new_comfort_state(active=True)
+        d = json.loads(cv.status_payload(cfg(), st, 50.0, False, True, T0))
+        self.assertEqual(d["comfort"], "ON")
+        self.assertIn(("binary_sensor", "comfort"), [(e[0], e[1]) for e in cv.HA_ENTITIES])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
