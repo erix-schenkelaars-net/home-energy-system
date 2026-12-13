@@ -1676,31 +1676,55 @@ class TestWarmFlowFloor(unittest.TestCase):
 
 class TestStopGuard(unittest.TestCase):
     """Stop guard (2026-12-01, shadow first): while the planner wants the heat pump running, the
-    target stays just above the water so the P60 does not stop itself (each stop = 60 min lockout)."""
+    target stays near the water so the P60 does not stop itself (each stop = 60 min lockout).
+    Reworked 2026-12-04 after it held the cap for 16 hours: negative margin, bound on the plan."""
 
-    def g(self, flow, water, running=True, margin=0.5, max_above=3.0, cap=46.0):
-        return wp.stop_guard_flow(flow, running, water, margin, max_above, cap)
+    def g(self, flow, water, running=True, margin=-1.0, max_above=3.0, cap=46.0, plan=None):
+        return wp.stop_guard_flow(flow, running, water, margin, max_above, cap, plan)
 
-    def test_raises_target_above_the_water_like_this_morning(self):
-        # 2026-12-01 05:40: target 38.7, water 40.6 -> the P60 stopped; the guard would ask 41.1
+    def test_raises_target_towards_the_water_like_12_01(self):
+        # 2026-12-01 05:40: target 38.7, water 40.6 -> the P60 stopped; the guard asks water - 1
         flow, why = self.g(38.7, 40.6)
-        self.assertEqual(flow, 41.1)
+        self.assertEqual(flow, 39.6)
         self.assertIn("stop-bewaker", why)
+        # 2026-12-03 08:01: target 34.5, water 37.8 -> stopped; now 36.8, 1 K under the water
+        self.assertEqual(self.g(34.5, 37.8)[0], 36.8)
 
     def test_bounded_over_the_plan_and_by_the_cap(self):
-        self.assertEqual(self.g(38.0, 45.0)[0], 41.0)                 # plan + 3 K, no ratchet
-        self.assertEqual(self.g(44.0, 46.0, cap=45.0)[0], 45.0)       # flow cap wins
+        self.assertEqual(self.g(38.0, 45.0)[0], 41.0)                 # plan + 3 K
+        self.assertEqual(self.g(44.0, 47.0, cap=45.0)[0], 45.0)       # flow cap wins
+
+    def test_bound_counts_from_the_plan_not_the_braked_flow(self):
+        # 12-04: plan 38 (warm floor), brake 41 from the previous 42, water 42.1
+        self.assertEqual(self.g(41.0, 42.1, cap=42.0, plan=38.0), (41.0, None))
+        # with a positive margin the bound still holds the plan + 3, not the braked flow + 3
+        self.assertEqual(self.g(39.0, 42.1, margin=0.5, cap=42.0, plan=38.0)[0], 41.0)
+
+    def test_replay_12_04_target_comes_down(self):
+        """Replay of 2026-12-04: plan 38 (warm floor), water follows the target with ~0.5 K lag.
+        Before the fix this sat at 42 every cycle; now it walks down to the plan."""
+        last, water, seen = 42.0, 42.1, []
+        for _ in range(8):
+            braked = max(38.0, last - 1.0)                            # drop brake, max -1 per cycle
+            flow, _why = self.g(braked, water, cap=42.0, plan=38.0)
+            seen.append(flow)
+            last, water = flow, flow + 0.5
+        self.assertEqual(seen[0], 41.0)
+        self.assertEqual(seen[-1], 38.0)
+        self.assertTrue(all(b <= a for a, b in zip(seen, seen[1:])))
 
     def test_does_nothing_when_not_needed(self):
         self.assertEqual(self.g(42.0, 40.0), (42.0, None))            # water well below target
-        self.assertEqual(self.g(40.0, 39.5), (40.0, None))            # water + margin == target
+        self.assertEqual(self.g(40.0, 41.0), (40.0, None))            # water + margin == target
         self.assertEqual(self.g(38.0, 41.0, running=False), (38.0, None))   # not running: start kick's job
         self.assertEqual(self.g(38.0, None), (38.0, None))
         self.assertEqual(self.g(None, 41.0), (None, None))
         self.assertEqual(self.g(38.0, 41.0, max_above=0.0), (38.0, None))   # off
 
-    def test_config_defaults_off(self):
-        self.assertEqual(wp.build_cfg()["stop_guard"], "off")
+    def test_config_defaults(self):
+        cfg = wp.build_cfg()
+        self.assertEqual(cfg["stop_guard"], "off")
+        self.assertEqual(cfg["stop_guard_margin"], -1.0)
 
 
 class TestZoneSensors(unittest.TestCase):

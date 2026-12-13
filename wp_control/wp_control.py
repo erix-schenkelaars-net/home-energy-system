@@ -521,7 +521,7 @@ def start_kick_flow(flow, running, water, gap, cap):
     return need, f"start-duw: {flow} -> {need}°C (water nu {water}°C + {gap:g}, WP start anders niet)"
 
 
-def stop_guard_flow(flow, running, water, margin, max_above, cap):
+def stop_guard_flow(flow, running, water, margin, max_above, cap, plan=None):
     """PURE: keep the target just above the water while the planner wants the heat pump to RUN, so the
     P60 never sees "target reached" and does not stop itself (each stop = ~60 min restart lockout).
 
@@ -531,15 +531,23 @@ def stop_guard_flow(flow, running, water, margin, max_above, cap):
     running at its minimum and the extra heat shows up as a slightly warmer room, which the next plan
     takes into account (or it stops the heat pump on purpose, at a moment of its choosing).
 
-    Water follows target, so this feeds a measurement back into the command: bounded to `max_above` K
-    over the planner's own target and to the flow cap, so it cannot ratchet. Only while running (before
-    a start, start_kick_flow handles the vessel water). Returns (flow, explanation or None)."""
+    Water follows target, so this feeds a measurement back into the command. Two things keep it from
+    ratcheting, both learnt on 2026-12-04, when it held 42 °C (the cap) for 16 hours against a 38 °C plan:
+    - `margin` is negative (default -1): the target may sit a little below the water, which the P60
+      tolerates (its self-stops came at water 1.9-3.3 K over the target). With a positive margin the
+      target never went below the water, the water never went below the target, and both stayed put.
+    - `max_above` counts from `plan`, the planner's own target (warm-radiator floor included) before
+      the drop brake. Counting from the braked flow, which is anchored on the previous command,
+      bounded nothing.
+    Also bounded by the flow cap. Only while running (before a start, start_kick_flow handles the vessel
+    water). Returns (flow, explanation or None)."""
     if flow is None or not running or water is None or max_above <= 0:
         return flow, None
-    need = round(min(water + margin, flow + max_above, cap), 1)
+    ref = flow if plan is None else plan
+    need = round(min(water + margin, ref + max_above, cap), 1)
     if need <= flow:
         return flow, None
-    return need, f"stop-bewaker: {flow} -> {need}°C (water {water}°C + {margin:g}, max +{max_above:g} K boven plan)"
+    return need, f"stop-bewaker: {flow} -> {need}°C (water {water}°C {margin:+g}, max plan {ref}+{max_above:g} K)"
 
 
 def live_water():
@@ -665,7 +673,7 @@ def build_cfg():
         "warm_ramp_min": float(os.environ.get("WP_WARM_RAMP_MIN", "120")),
         # stop guard (2026-12-01, see stop_guard_flow): off | shadow (log only) | live
         "stop_guard":           os.environ.get("WP_STOP_GUARD", "off").strip().lower(),
-        "stop_guard_margin":    float(os.environ.get("WP_STOP_GUARD_MARGIN", "0.5")),
+        "stop_guard_margin":    float(os.environ.get("WP_STOP_GUARD_MARGIN", "-1")),
         "stop_guard_max_above": float(os.environ.get("WP_STOP_GUARD_MAX_ABOVE", "3")),
         # after a defrost the same ramp from the water (defrost_soft_flow); 0 = off
         "defrost_soft":  os.environ.get("WP_DEFROST_SOFTSTART", "1").strip() not in ("0", "", "false", "no"),
@@ -2194,6 +2202,7 @@ def main():
                         flow, changed = apply_warm_floor(flow, wfloor, planned.get("flow_cap", cfg["flow_cap"]))
                         if changed:
                             dbg("PLAN", f"{wwhy}: {flow0} -> {flow}°C")
+                        plan_flow = flow     # the stop guard's reference: the plan before the ramps and brake
                         tmin_now = planned.get("tmin_now")
                         below_floor = tmin_now is not None and room is not None and room < tmin_now
                         # all three ramps below climb faster in frost (no overshoot risk there)
@@ -2228,7 +2237,7 @@ def main():
                         if cfg["stop_guard"] in ("shadow", "live"):
                             gflow, why = stop_guard_flow(flow, planned["running"], water,
                                                          cfg["stop_guard_margin"], cfg["stop_guard_max_above"],
-                                                         planned.get("flow_cap", cfg["flow_cap"]))
+                                                         planned.get("flow_cap", cfg["flow_cap"]), plan_flow)
                             if why:
                                 if cfg["stop_guard"] == "live":
                                     flow = gflow
