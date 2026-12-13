@@ -106,9 +106,13 @@ _CELLS = [f"seplos_cel{i}_voltage_min_v" for i in range(1, 17)]
 
 
 def db_connect():
+    # autocommit: without it the first SELECT opens a transaction that is never closed (the loop
+    # only commits when it writes, and it only writes on a fresh row), so InnoDB's REPEATABLE READ
+    # keeps returning that first snapshot forever -- the monitor froze at its start values (2026-12-10).
     return mysql.connector.connect(
         host=os.environ["DB_HOST"], user=os.environ["DB_USER"],
         password=os.environ["DB_PASSWORD"], database=os.environ["DB_NAME"],
+        autocommit=True,
     )
 
 
@@ -313,6 +317,8 @@ def run_db_mode():
     while True:
         try:
             snap = read_snapshot(conn)
+            if snap["sph_power_w"] is None:   # the newest 5-min row may not have read_growatt's column yet
+                snap["sph_power_w"] = read_latest_sph_power(conn)
             guard = cell_guard(snap["cell_max_mv"])
             phase = phase_of(snap["cell_max_mv"], snap["pack_current_a"], snap["cell_delta_mv"])
             sph_bad = sph_interference(snap["sph_power_w"])

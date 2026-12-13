@@ -33,6 +33,16 @@ class TestCadence(unittest.TestCase):
         self.assertEqual(cal.cadence_seconds(None), 60)
 
 
+class TestDbConnect(unittest.TestCase):
+    def test_autocommit_so_each_poll_sees_fresh_rows(self):
+        # Without autocommit the polling loop stays in one REPEATABLE READ transaction and keeps
+        # reading its first snapshot (the monitor froze at start values on 2026-12-10).
+        connect = sys.modules["mysql.connector"].connect
+        connect.reset_mock()
+        cal.db_connect()
+        self.assertIs(connect.call_args.kwargs.get("autocommit"), True)
+
+
 class TestCellGuard(unittest.TestCase):
     def test_levels(self):
         self.assertEqual(cal.cell_guard(3500), "ok")
