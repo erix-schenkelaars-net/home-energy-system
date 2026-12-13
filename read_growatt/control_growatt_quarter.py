@@ -185,7 +185,7 @@ MQTT_BROKER        = os.environ["MQTT_BROKER"]
 MQTT_PORT          = int(os.environ.get("MQTT_PORT", 1883))
 MQTT_USERNAME      = os.environ.get("MQTT_USERNAME", "")
 MQTT_PASSWORD      = os.environ.get("MQTT_PASSWORD", "")
-RELAY_TOPIC        = "zigbee2mqtt/PV MHCOZY 4 channel relais/set"  # configurable: Zigbee relay for PV contactors
+RELAY_TOPIC        = "zigbee2mqtt/4_relais_switch_for_PV/set"  # Zigbee relay for the PV DC contactors (z2m name, renamed 2026-12-11 from "PV MHCOZY 4 channel relais")
 PV_CURTAIL_MIN_KWH = 0.05   # threshold below which curtailment is ignored
 
 # --- PV string fault alarm (purely on VOLTAGE, not power) ---------------------
@@ -479,6 +479,17 @@ def soc_latch_condition(run, soc):
             elif soc_end is not None and last_soc >= (soc_end + SOC_HYST) and soc <= soc_end:
                 triggered = True
                 reason    = "LOAD_FIRST lower SOC reached"
+
+            # A sph5k.conf schedule's LOAD_FIRST floor must also hold when the window opens at or
+            # below it: the crossing check above never fires then, and the house drained the
+            # battery to the SPH's own 19 % cutoff (2026-12-08: a "down to 80 %" window opened at
+            # 74.6 % and ended at 20.3 %). Schedules only: their lock holds until the window ends.
+            # DB/BASE runs carry the 14 % safety floor and are re-evaluated every loop, so a
+            # level trigger there would hold STANDBY and block the emergency charge.
+            elif (soc_end is not None and run.source == Source.SCHEDULE
+                  and soc <= soc_end):
+                triggered = True
+                reason    = "LOAD_FIRST schedule at/below its SOC floor"
 
         # BATTERY_FIRST charging
         elif mode in (RunMode.CHARGE, RunMode.PV_CHARGE) and soc_end is not None:

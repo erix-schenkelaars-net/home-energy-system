@@ -109,7 +109,7 @@ def make_control_command(mode=ctrl.RunMode.CHARGE,
     )
 
 
-def make_active_run(mode, soc_end=85, priority=None):
+def make_active_run(mode, soc_end=85, priority=None, source=None):
     return ctrl.ActiveRun(
         priority=priority or ctrl.Priority.BATTERY_FIRST,
         mode=mode,
@@ -119,7 +119,7 @@ def make_active_run(mode, soc_end=85, priority=None):
         soc_end=soc_end,
         minutes_end=30,
         started_at=datetime.now(),
-        source=ctrl.Source.BASE,
+        source=source or ctrl.Source.BASE,
         source_name=None,
     )
 
@@ -476,6 +476,45 @@ class TestSocLatch(unittest.TestCase):
         run = make_active_run(ctrl.RunMode.DISCHARGE, soc_end=25)
         ctrl.last_soc = 35.0
         self.assertFalse(ctrl.soc_latch_condition(run, 30.0))
+
+    # LOAD_FIRST floor of a sph5k.conf schedule (top-balance 2026-12-08: the "down to 80 %"
+    # window opened at 74.6 %, never crossed 80 % and drained the battery to 20 %).
+    def _load_first_run(self, soc_end, source):
+        return make_active_run(ctrl.RunMode.STANDBY, soc_end=soc_end,
+                               priority=ctrl.Priority.LOAD_FIRST, source=source)
+
+    def test_load_first_schedule_latches_when_window_opens_below_floor(self):
+        run = self._load_first_run(80, ctrl.Source.SCHEDULE)
+        ctrl.last_soc = 74.6                     # previous loop was the charge window
+        self.assertTrue(ctrl.soc_latch_condition(run, 74.6))
+
+    def test_load_first_schedule_latches_on_first_loop_below_floor(self):
+        run = self._load_first_run(80, ctrl.Source.SCHEDULE)
+        ctrl.last_soc = None                     # e.g. right after a service restart
+        ctrl.soc_latch_condition(run, 74.6)      # first call only records last_soc
+        self.assertTrue(ctrl.soc_latch_condition(run, 74.5))
+
+    def test_load_first_schedule_no_latch_above_floor(self):
+        run = self._load_first_run(80, ctrl.Source.SCHEDULE)
+        ctrl.last_soc = 89.0
+        self.assertFalse(ctrl.soc_latch_condition(run, 88.0))
+
+    def test_load_first_schedule_latches_when_crossing_floor(self):
+        run = self._load_first_run(80, ctrl.Source.SCHEDULE)
+        ctrl.last_soc = 83.0
+        self.assertTrue(ctrl.soc_latch_condition(run, 79.9))
+
+    def test_load_first_safety_floor_from_db_not_level_triggered(self):
+        # Optimizer (DB) slots run as Source.BASE with the 14 % safety floor and are re-evaluated
+        # every loop: a level trigger would hold STANDBY below 14 % and block the emergency charge.
+        run = self._load_first_run(ctrl.SOC_LOW_STOP, ctrl.Source.BASE)
+        ctrl.last_soc = 13.0
+        self.assertFalse(ctrl.soc_latch_condition(run, 13.0))
+
+    def test_load_first_base_floor_still_crossing_only(self):
+        run = self._load_first_run(80, ctrl.Source.BASE)
+        ctrl.last_soc = 74.6
+        self.assertFalse(ctrl.soc_latch_condition(run, 74.6))
 
 
 # ══════════════════════════════════════════════════════════════════════════════

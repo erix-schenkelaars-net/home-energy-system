@@ -19,7 +19,7 @@ Also handles:
 |-----------|--------|---------|
 | `/dev/sphgen` | Growatt SPH5000 | Modbus RTU (9600 baud) |
 | `/dev/tty_seplos` | Seplos BMS | Modbus RTU (19200 baud) |
-| MQTT (Zigbee2MQTT) | PV contactors (MHCOZY 4-ch relay) | JSON via paho |
+| MQTT (Zigbee2MQTT) | PV DC contactors (MHCOZY 4-ch relay, z2m `4_relais_switch_for_PV`) | JSON via paho |
 | MariaDB | `battery_schedule` table | TCP |
 
 ## Control loop
