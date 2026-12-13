@@ -843,6 +843,19 @@ class TestLiveDecision(unittest.TestCase):
         self.assertFalse(d["heat"]); self.assertIsNone(d["flow"])
         self.assertEqual(d["room_sp"], 21.5)        # max of next 2 h, half degrees (OTThing suspend = sp+1.5)
 
+    def test_room_setpoint_stays_above_the_room_while_heating(self):
+        from unittest.mock import patch
+        # 2026-12-13 14:30: planned 21.71 -> 21.5 sent in a 21.7 room, the P60 stopped itself for an hour
+        res = dict(self.RES_ON, room=[21.71] * 8)
+        sp = lambda room, r=res: wpp.live_decision(PARAMS, r, room, 39.0, True, 28, 50)["room_sp"]
+        self.assertEqual(sp(21.7), 22.5)
+        self.assertEqual(sp(21.5), 22.0)                                  # exactly 0.5 above, no extra step
+        self.assertEqual(sp(21.0, dict(res, room=[22.4] * 8)), 22.5)      # a higher plan still wins
+        for tenth in range(180, 240):
+            self.assertGreaterEqual(sp(tenth / 10) - tenth / 10, 0.5 - 1e-9)
+        with patch.object(wpp, "ROOM_SP_ABOVE", 0.0):
+            self.assertEqual(sp(21.7), 21.5)                              # 0 = the old behaviour
+
     def test_supply_clamped(self):
         res = dict(self.RES_ON, Q=[10.0])
         self.assertEqual(wpp.live_decision(PARAMS, res, 21.0, None, False, 28, 50)["flow"], 50)

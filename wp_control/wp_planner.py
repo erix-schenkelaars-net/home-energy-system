@@ -61,6 +61,8 @@ TANGENTS = tuple(x / 2 for x in range(3, 21))   # 1.5 .. 10 kW every 0.5: coarse
 # floor and forecast outside temperature (heat_cap), so in frost it never makes the floor unreachable:
 # at 0.251 kW/K, 6 kW holds 21.7 down to about -2 °C, 19.5 at night down to about -4.4 °C.
 QMAX = float(os.environ.get("WP_QMAX", "6.0"))
+# K the room setpoint sent to the P60 stays above the measured room while the plan wants heat (see live_decision)
+ROOM_SP_ABOVE = float(os.environ.get("WP_ROOM_SP_ABOVE", "0.5"))
 # A bump needs at least this long after the restart lockout, else it is left out of the plan. 11-08: stop
 # at 16:00, bump at 16:09 until 17:09: the only quarter it could still act on was 17:00, so the plan
 # bought 5 kW at EUR 0.50 for a 22.8 floor it could never reach.
@@ -839,13 +841,20 @@ def live_decision(params, res, room, outlet, running, flow_min, flow_cap):
            measured supply back into the target.)
     off -> off.
     room_sp is sent as the OTThing room setpoint: the OTThing suspends heating above setpoint+1.5,
-    so it must follow the PLANNED room (which may sit well above the comfort floor), not the floor."""
+    so it must follow the PLANNED room (which may sit well above the comfort floor), not the floor.
+    While heating it is also at least ROOM_SP_ABOVE over the measured room, rounded UP: the P60 gets
+    this value as its room setpoint and sometimes stops itself once the room has reached it, with an
+    hour of restart lockout. Rounding to the nearest half sent 21.5 in a 21.7 room (2026-12-13 14:30).
+    From 11-10 to 12-13, above 2 °C outside: 1 self-stop in 398 h with the room below this setpoint,
+    7 in 200 h with the room at or above it. It does not add heat: flow and on/off stay the plan's."""
     w = params["heat_pump"]
     on, q = bool(res["on"][0]), res["Q"][0]
     flow = None
     if on:
         flow = round(min(max(hm.flow_for_heat(w, room, q), flow_min), flow_cap), 1)
     room_sp = round(max(res["room"][:8]) * 2) / 2      # next 2 h, OTThing takes half degrees
+    if on and room is not None and ROOM_SP_ABOVE > 0:
+        room_sp = max(room_sp, math.ceil(round((room + ROOM_SP_ABOVE) * 2, 3)) / 2)
     return {"heat": on, "flow": flow, "q": q, "elec": res["elec"][0], "room_next": res["room"][0],
             "room_sp": room_sp}
 

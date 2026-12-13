@@ -259,7 +259,9 @@ the return while the compressor runs; two consecutive 5-min rows with return −
 every defrost 10-20..11-14, plus one the frozen feed reported as "heating" (11-10 11:35), with no
 false alarm. If the OTThing rows are missing, the floor is simply not relaxed.
 
-**Honeywell knob too low** (2026-11-15). The P60 receives the Honeywell knob as OpenTherm ID16 (the
+**Honeywell knob too low** (2026-11-15; doubtful since 2026-12-13: the setpoint the Sparrow itself reports
+equalled the OTThing room setpoint in 99 % of the rows where the two differed, not the knob, see
+`WP_ROOM_SP_ABOVE`). The P60 receives the Honeywell knob as OpenTherm ID16 (the
 OTThing in Repeater mode forwards ID16/ID24 unchanged, firmware 2.61 to 2.63-RC3) and stops itself when
 the room gets about 0.5 K above it, even while we still ask for heat, followed by an hour of restart
 lockout. 11-05 14:50, 11-09 04:10 and 11-12 15:07, each time with the knob below 22.5; all other stops
@@ -436,6 +438,7 @@ room keeps falling for a while longer than predicted.
 | `WP_COMFORT_ADJ_UP` / `WP_COMFORT_ADJ_DOWN` | `0.5` / `0.3` | most the floor is raised in frost / lowered on mild days (K) |
 | `WP_COMFORT_OUT_AVG_H` | `6` | "outside" = the mean of the last this many hours (sensor history, then the corrected forecast): walls follow the weather slowly, one cold hour does not move the floor. The defrost relax and a manual lowering still apply on top; a bump does not get the shift |
 | `WP_PLAN_MARGIN` | `0.2` | K the plan keeps above the comfort floor. Was the model's p90 error; part of that was defrosts, so it can go lower now |
+| `WP_ROOM_SP_ABOVE` | `0.5` | while the plan heats, the room setpoint sent to the P60 is at least this many K above the measured room, rounded up to half degrees. The P60 sometimes stops itself once the room has reached that setpoint (an hour of restart lockout), and rounding the planned room to the nearest half sent 21.5 in a 21.7 room (2026-12-13 14:30). 2026-11-10..12-13 above 2 °C outside: 1 self-stop in 398 h with the room below it, 7 in 200 h at or above it. No extra heat: flow target and on/off stay the plan's. The OTThing room suspend (setpoint + 1.5) acts up to ~1 K later. On trial since 2026-12-13; does not address the stops in frost. `0` = off |
 | `WP_DEFROST_RATE` / `WP_DEFROST_T0` | `0.111` / `3.6` | expected defrosts per running hour = RATE * max(0, T0 − T_out) |
 | `WP_DEFROST_RH_COEF` / `WP_DEFROST_RH_REF` | `0.26` / `85` | humidity factor 1 + COEF * (RH − REF) / 10, clamped 0.5..1.5 |
 | `WP_DEFROST_KWH` | `1.7` | heat lost per defrost; `0` switches the expected defrost loss off |
