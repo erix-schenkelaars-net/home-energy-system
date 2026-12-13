@@ -41,7 +41,7 @@ The Weheat data arrives as strings with variable formatting (sometimes with a co
 | `MQTT_BROKER`, `MQTT_PORT`, `MQTT_USERNAME`, `MQTT_PASSWORD` | Broker credentials |
 | `DB_HOST`, `DB_USER`, `DB_PASSWORD`, `DB_NAME` | MariaDB credentials |
 | `P60_FREEZE_NULL_MIN` | `15` — feed unchanged this long while the OTThing moves = frozen: write NULL |
-| `P60_FREEZE_ALERT_MIN` | `60` — frozen this long: alert `p60_feed_frozen` in `alert_latch` |
+| `P60_FREEZE_ALERT_MIN` | `60` — frozen this long: alert `wp_p60_feed_frozen` in `alert_latch` (the `wp_` prefix puts it on the heat-pump tile) |
 | `P60_FREEZE_OT_RANGE` | `0.5` — °C the OTThing flow temperature must move in that window to call it a freeze |
 
 ## Feed-freeze detection
@@ -57,8 +57,8 @@ reloaded in HA (Settings → Devices & services → Weheat → ⋮ → Reload). 
   `P60_FREEZE_OT_RANGE` in that window. An idle heat pump with a flat OTThing is not a freeze.
 - While frozen, the `sparrow_*` columns are written as NULL, and the copies already written since the last
   change are NULLed too, so the planner and the model fits never see them.
-- After `P60_FREEZE_ALERT_MIN` the alert `p60_feed_frozen` is raised (WordPress banner + HA push), once;
-  it clears when the feed moves again. Log text: `P60-feed BEVROREN`, `MELDING p60_feed_frozen`.
+- After `P60_FREEZE_ALERT_MIN` the alert `wp_p60_feed_frozen` is raised (WordPress banner + HA push), once;
+  it clears when the feed moves again. Log text: `P60-feed BEVROREN`, `MELDING wp_p60_feed_frozen`.
 
 Backtest 2026-10-01..11-24 (54 days): 30 freezes of ≥ 15 min with a moving OTThing, 1 of ≥ 60 min
 (11-16, 245 min).

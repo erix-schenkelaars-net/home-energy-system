@@ -104,7 +104,7 @@ last_p60_data = None
 FREEZE_NULL_MIN  = float(os.environ.get("P60_FREEZE_NULL_MIN", "15"))
 FREEZE_ALERT_MIN = float(os.environ.get("P60_FREEZE_ALERT_MIN", "60"))
 FREEZE_OT_RANGE  = float(os.environ.get("P60_FREEZE_OT_RANGE", "0.5"))
-FREEZE_KEY       = "p60_feed_frozen"
+FREEZE_KEY       = "wp_p60_feed_frozen"   # wp_ prefix: WordPress shows it on the heat-pump tile + page
 
 FP_KEYS = ("sparrow_water_outlet_temp_c", "sparrow_water_inlet_temp_c", "sparrow_inlet_temp_c",
            "sparrow_outside_temp_c", "sparrow_input_power_w", "sparrow_output_power_w",
@@ -167,7 +167,7 @@ def handle_freeze_alert(alert):
     if alert and not _freeze["alerted"]:
         mins = (datetime.now() - _freeze["since"]).total_seconds() / 60
         alert_trigger(FREEZE_KEY, f"P60-data (Weheat) staat al {mins:.0f} min stil terwijl de OTThing wel "
-                                  "verandert. HA: Instellingen > Apparaten & diensten > Weheat > ⋮ > Herladen")
+                                  "verandert. HA: Settings > Devices & services > Weheat > ⋮ > Reload")
         _freeze["alerted"] = True
         dbg(1, "MAIN", f"MELDING {FREEZE_KEY} gezet ({mins:.0f} min bevroren)")
     elif not alert and _freeze["alerted"] and not _freeze["frozen"]:

@@ -309,7 +309,7 @@ class TestFreezeCycle(unittest.TestCase):
     def test_alert_after_an_hour_once_then_cleared(self):
         self._age(70, 3.8)
         mod.alert_trigger.assert_called_once()
-        self.assertEqual(mod.alert_trigger.call_args.args[0], "p60_feed_frozen")
+        self.assertEqual(mod.alert_trigger.call_args.args[0], "wp_p60_feed_frozen")
         mod.execute_cycle()                                   # still frozen: no second alert
         mod.alert_trigger.assert_called_once()
         self.PAYLOAD = dict(self.PAYLOAD, **{"sensor.sparrow_p60_heat_pump_water_outlet_temperature": 40.8})
