@@ -196,9 +196,29 @@ def read_requirements(text: str) -> list[tuple[str, str, str]]:
     return out
 
 
-def pypi_report(name: str, version: str) -> tuple[str, str, str, int, int]:
-    """(newest stable, its age, TAKE = newest in our major that is >= MIN_AGE_DAYS old,
-    known vulns in our version, known vulns in TAKE)."""
+def py_ok(spec: str | None, py: str | None) -> bool:
+    """Does a release's Requires-Python (e.g. ">=3.12", ">=3.7,<3.11") admit Python `py` ("3.11")?
+    Unknown spec or unknown py: yes. numpy 2.5 needs >=3.12 and was once offered to a 3.11 image."""
+    if not spec or not py:
+        return True
+    have = vkey(py)
+    for part in spec.split(","):
+        m = re.fullmatch(r"\s*(>=|<=|==|!=|>|<|~=)\s*([\d.]+)(\.\*)?\s*", part)
+        if not m:
+            continue
+        op, v = m.group(1), vkey(m.group(2))
+        n = len(v)
+        h = have[:n] if op in ("==", "!=") and m.group(3) else have
+        ok = {">=": h >= v, ">": h > v, "<=": h <= v, "<": h < v, "==": h == v, "!=": h != v,
+              "~=": h >= v and have[:n - 1] == v[:n - 1]}[op]
+        if not ok:
+            return False
+    return True
+
+
+def pypi_report(name: str, version: str, py: str | None = None) -> tuple[str, str, str, int, int]:
+    """(newest stable, its age, TAKE = newest in our major that is >= MIN_AGE_DAYS old and installs
+    on the service's Python `py`, known vulns in our version, known vulns in TAKE)."""
     d = get_json(f"https://pypi.org/pypi/{name}/json")
     stable = {v: files for v, files in d["releases"].items()
               if files and re.fullmatch(r"[\d.]+(\.post\d+)?", v)
@@ -210,7 +230,8 @@ def pypi_report(name: str, version: str) -> tuple[str, str, str, int, int]:
     def old_enough(v):
         a = age_days(stable[v][0].get("upload_time_iso_8601"))
         return a != "?" and int(a) >= MIN_AGE_DAYS
-    take = max((v for v in stable if v.split(".")[0] == major and old_enough(v)), key=vkey, default="")
+    take = max((v for v in stable if v.split(".")[0] == major and old_enough(v)
+                and py_ok(stable[v][0].get("requires_python"), py)), key=vkey, default="")
     if take and vkey(take) < vkey(version):
         take = version                      # never suggest a downgrade
 
@@ -331,13 +352,18 @@ def report_host(label: str, files: dict[str, str], running: dict[str, set[str]],
 
     print(f"\n{'service':<20} {'package':<26} {'current':<14} {'vulns':>5}  {'take (>=14 d)':<14} {'vulns':>5}  {'newest':<14} {'age d':>6}")
     per_svc: dict[str, int] = {}
+    pyver = {}                              # service -> "3.X" of its python base image, for Requires-Python
+    for svc, img, kind in find_images(files):
+        m = re.match(r"python:(3\.\d+)", img)
+        if m and kind == "FROM":
+            pyver[svc] = m.group(1)
     for path, text in sorted(files.items()):
         svc, _, name = path.partition("/")
         if name != "requirements.txt" or (want and svc not in want):
             continue
         for pkg, op, ver in read_requirements(text):
             try:
-                newest, age, take, vulns, vulns_take = pypi_report(pkg, ver)
+                newest, age, take, vulns, vulns_take = pypi_report(pkg, ver, pyver.get(svc))
             except Exception as e:
                 print(f"{svc:<20} {pkg:<26} {ver:<14} lookup failed: {e}")
                 continue
