@@ -1,7 +1,7 @@
 services:
   zigbee2mqtt:
     # Same version the HA add-on ran (2.14.3), so the database and state carry over unchanged.
-    image: koenkk/zigbee2mqtt:2.14.3
+    image: koenkk/zigbee2mqtt:2.14.4
     container_name: zigbee2mqtt
     restart: unless-stopped
     stop_grace_period: 20s          # the wrapper forwards SIGTERM; z2m saves database.db + state.json

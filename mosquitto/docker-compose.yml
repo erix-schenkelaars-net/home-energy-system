@@ -1,7 +1,7 @@
 services:
   mosquitto:
     # Same broker version as the HA add-on it replaces (2.1.2). The official image tags 2.1.x only as -alpine.
-    image: eclipse-mosquitto:2.1.2-alpine
+    image: eclipse-mosquitto:2.1.4-alpine
     container_name: mosquitto
     restart: unless-stopped
     stop_grace_period: 10s          # the wrapper forwards SIGTERM; mosquitto saves its retained messages
