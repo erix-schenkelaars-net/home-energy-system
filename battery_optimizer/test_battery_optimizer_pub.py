@@ -2503,5 +2503,29 @@ class TestZ2mSwitchParse(unittest.TestCase):
         self.assertEqual(mod.parse_z2m_switch(b'{"state":"TOGGLE"}'), (None, None))
 
 
+class TestClassifySlot(unittest.TestCase):
+    """classify_slot(): the inverter action from the MILP solution of one slot."""
+
+    def test_idle_battery_at_night_is_standby(self):
+        # 2026-12-20 01:45: co=0, sb=0 (MIP gap ate the STANDBY reward), no discharge, no PV.
+        # The LP meant battery at rest; LOAD_FIRST would drain it into the house.
+        self.assertEqual(mod.classify_slot(0, 0, 0.0, 0.0, 0.0, standby_enabled=True), ("STANDBY", 0.0))
+
+    def test_night_discharge_into_house_stays_load_first(self):
+        # A small night load the battery really covers (0.05 kWh/slot = 0.2 kW, below LP_DISCHARGE_MIN_KW)
+        self.assertEqual(mod.classify_slot(0, 0, 0.0, 0.2, 0.0, standby_enabled=True)[0], "LOAD_FIRST")
+
+    def test_pv_surplus_stays_load_first(self):
+        self.assertEqual(mod.classify_slot(0, 0, 0.8, 0.0, 0.8, standby_enabled=True), ("LOAD_FIRST", 0.8))
+
+    def test_standby_disabled_keeps_old_label(self):
+        self.assertEqual(mod.classify_slot(0, 0, 0.0, 0.0, 0.0, standby_enabled=False)[0], "LOAD_FIRST")
+
+    def test_other_branches_unchanged(self):
+        self.assertEqual(mod.classify_slot(0, 1, 0.0, 0.0, 0.0), ("STANDBY", 0.0))
+        self.assertEqual(mod.classify_slot(1, 0, 0.0, 2.0, 0.0)[0], "BATTERY_FIRST+DISCHARGE")
+        self.assertEqual(mod.classify_slot(1, 0, 3.0, 0.0, 0.0), ("BATTERY_FIRST+CHARGE", min(3.0, mod.BAT_MAX_CHARGE_KW)))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

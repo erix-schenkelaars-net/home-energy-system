@@ -186,6 +186,36 @@ PV_CURTAIL_MIN_KWH  = 0.05  # below this threshold, do not report as curtailment
 LP_STANDBY_ENABLED  = True
 
 
+def classify_slot(co: int, sb: int, ck: float, bd: float, sur: float,
+                  standby_enabled: bool = None) -> tuple[str, float]:
+    """Inverter action and charge_kw for one slot from the MILP solution: charge_on (co), standby (sb),
+    charge kW (ck), battery discharge kW (bd) and PV surplus kWh (sur).
+
+    co=0 with no PV surplus and no planned discharge means the LP meant the battery at rest with the grid
+    covering the load. That is STANDBY, not LOAD_FIRST: in LOAD_FIRST the inverter drains the battery
+    into the house. Both cost the same in the model, and the -1e-4 STANDBY reward that should break the
+    tie is below the solver's default MIP gap, so the solver often leaves sb=0. On 2026-12-20 that put
+    LOAD_FIRST on the cheapest night slot (01:45, 0.21 kWh at 0.28 instead of ~0.37 in the evening)."""
+    if standby_enabled is None:
+        standby_enabled = LP_STANDBY_ENABLED
+    if sb == 1:
+        return "STANDBY", 0.0
+    if co == 1 and bd >= LP_DISCHARGE_MIN_KW:
+        return "BATTERY_FIRST+DISCHARGE", 0.0
+    if co == 1 and ck >= BAT_MIN_CHARGE_KW * 0.5:
+        if ck > sur + 0.05:
+            # LP planned charge exceeds PV surplus → grid must supplement → BATTERY_FIRST
+            return "BATTERY_FIRST+CHARGE", min(ck, BAT_MAX_CHARGE_KW)
+        # PV surplus covers the charge → LOAD_FIRST lets SPH handle
+        # PV→load→battery→grid naturally with zero grid pull-in
+        return "LOAD_FIRST", min(ck, sur)
+    if co == 0:
+        if standby_enabled and sur <= 0 and bd * SLOT_H < LP_IDLE_BAT_KWH:
+            return "STANDBY", 0.0                   # battery idle in the LP: see docstring
+        return "LOAD_FIRST", min(ck, sur)           # = pv_surplus (forced by constraint 2)
+    return "LOAD_FIRST", 0.0                        # co=1 but no meaningful charge/discharge
+
+
 
 # ---------------------------------------------------------------------------
 # ENERGY TARIFFS — single source of truth is the erix_db.energy_tariffs table
@@ -2991,35 +3021,11 @@ def optimise(  # noqa: C901
 
     # Classify action for each slot
     for t, slot in enumerate(slots):
-        co  = round(charge_on[t])
-        sb  = round(standby_sol[t]) if LP_STANDBY_ENABLED else 0
-        ck  = charge_kw_sol[t]
-        bd  = bat_disch_sol[t]
-        sur = pv_surplus[t]
         slot.ev_kwh         = ev_load[t]
         slot.pv_curtail_kwh = max(0.0, pv_curtail_sol[t])
-        if sb == 1:
-            slot.action    = "STANDBY"
-            slot.charge_kw = 0.0
-        elif co == 1 and bd >= LP_DISCHARGE_MIN_KW:
-            slot.action    = "BATTERY_FIRST+DISCHARGE"
-            slot.charge_kw = 0.0
-        elif co == 1 and ck >= BAT_MIN_CHARGE_KW * 0.5:
-            if ck > sur + 0.05:
-                # LP planned charge exceeds PV surplus → grid must supplement → BATTERY_FIRST
-                slot.action    = "BATTERY_FIRST+CHARGE"
-                slot.charge_kw = min(ck, BAT_MAX_CHARGE_KW)
-            else:
-                # PV surplus covers the charge → LOAD_FIRST lets SPH handle
-                # PV→load→battery→grid naturally with zero grid pull-in
-                slot.action    = "LOAD_FIRST"
-                slot.charge_kw = min(ck, sur)
-        elif co == 0:
-            slot.action    = "LOAD_FIRST"
-            slot.charge_kw = min(ck, sur)  # = pv_surplus (forced by constraint 2)
-        else:
-            slot.action    = "LOAD_FIRST"  # co=1 but no meaningful charge/discharge
-            slot.charge_kw = 0.0
+        slot.action, slot.charge_kw = classify_slot(
+            round(charge_on[t]), round(standby_sol[t]) if LP_STANDBY_ENABLED else 0,
+            charge_kw_sol[t], bat_disch_sol[t], pv_surplus[t])
 
     curtailed_slots = [(t, s) for t, s in enumerate(slots)
                        if s.pv_curtail_kwh >= PV_CURTAIL_MIN_KWH]
