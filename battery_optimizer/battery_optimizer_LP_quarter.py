@@ -175,6 +175,17 @@ CHARGE_GRID_MIN_MARGIN_EUR_KWH = float(os.getenv("CHARGE_GRID_MIN_MARGIN_EUR_KWH
 PV_ROOM_PENALTY_EUR_KWH = 0.08
 PV_SURPLUS_THRESHOLD_KWH = 0.3
 
+# Value of the energy still in the battery at the end of the horizon (€/kWh at the cells).
+# Without it the LP treats the last SoC as worthless, so cheap slots near the end of the known
+# prices are never used to charge: on 2026-12-25 the plan for 26 Dec left the battery at 20 %
+# all evening while 21:00-23:45 cost 0.14-0.18 all-in, because the next day's prices (which
+# would make that energy useful) only arrive at ~13:00. The value is the 25th percentile of the
+# import prices in the horizon's deficit slots -- a deliberately conservative guess at what a
+# stored kWh will displace tomorrow -- times the discharge efficiency, minus the wear the later
+# discharge will cost. Set TERMINAL_SOC_VALUE=0 to restore the old behaviour without a redeploy.
+TERMINAL_SOC_VALUE_ENABLED    = os.getenv("TERMINAL_SOC_VALUE", "1") not in ("0", "false", "False", "")
+TERMINAL_SOC_VALUE_PERCENTILE = 25
+
 PV_CURTAIL_ENABLED  = True
 PV_CURTAIL_MIN_KWH  = 0.05  # below this threshold, do not report as curtailment
 
@@ -2547,17 +2558,40 @@ def compute_soc_floor_schedule(slots: list[HourSlot], ev_load: list[float]) -> l
     return [BAT_MIN_KWH + SPH_STANDBY_KW * h for h in hours_to_pv]
 
 
+def terminal_soc_value(slots: list[HourSlot], ev_load: list[float]) -> float:
+    """€/kWh at the cells of the energy left in the battery after the last slot.
+
+    0.0 when disabled or when the horizon has no deficit slot to judge it by.
+    """
+    if not TERMINAL_SOC_VALUE_ENABLED:
+        return 0.0
+    deficit_prices = [
+        s.import_price() for t, s in enumerate(slots)
+        if s.pv_kwh - s.load_kwh - ev_load[t] < 0
+    ]
+    if not deficit_prices:
+        return 0.0
+    p = float(np.percentile(deficit_prices, TERMINAL_SOC_VALUE_PERCENTILE))
+    return max(0.0, p * BAT_DISCHARGE_EFF - BAT_WEAR_EUR_KWH)
+
+
 def compute_max_worthwhile_charge_price(slots: list[HourSlot],
                                          ev_load: list[float],
-                                         from_t: int) -> float:
+                                         from_t: int,
+                                         terminal_value: float = 0.0) -> float:
+    # A kWh bought from the grid lands as BAT_CHARGE_EFF kWh at the cells, which the
+    # terminal value prices; it is a floor for slots near the end of the horizon.
+    terminal_price = (terminal_value * BAT_CHARGE_EFF - CHARGE_GRID_MIN_MARGIN_EUR_KWH
+                      if terminal_value > 0 else 0.0)
     future_import_prices = [
         slots[t].import_price()
         for t in range(from_t + 1, len(slots))
         if slots[t].pv_kwh - slots[t].load_kwh - ev_load[t] < 0
     ]
     if not future_import_prices:
-        return 0.0
-    return max(future_import_prices) * BAT_ROUNDTRIP_EFF - CHARGE_GRID_MIN_MARGIN_EUR_KWH
+        return max(terminal_price, 0.0)
+    return max(max(future_import_prices) * BAT_ROUNDTRIP_EFF - CHARGE_GRID_MIN_MARGIN_EUR_KWH,
+               terminal_price)
 
 
 # ---------------------------------------------------------------------------
@@ -2773,11 +2807,14 @@ def optimise(  # noqa: C901
     initial_soc_kwh      = max(initial_soc_kwh_raw, BAT_MIN_KWH)
     current_charge_price = slots[0].import_price()
     discharge_target_t   = find_discharge_target_slot(slots, ev_load, current_charge_price)
-    max_charge_price     = [compute_max_worthwhile_charge_price(slots, ev_load, t) for t in range(n)]
+    terminal_value       = terminal_soc_value(slots, ev_load)
+    max_charge_price     = [compute_max_worthwhile_charge_price(slots, ev_load, t, terminal_value)
+                            for t in range(n)]
 
-    log.info("LP: discharge_target_t=%s  max_charge_price[0]=%.4f",
+    log.info("LP: discharge_target_t=%s  max_charge_price[0]=%.4f  terminal_soc_value=%.4f",
              discharge_target_t,
-             max_charge_price[0] if max_charge_price else 0.0)
+             max_charge_price[0] if max_charge_price else 0.0,
+             terminal_value)
 
     # Variable layout (8n+1 total — passive_charge removed):
     #   [0..n-1]        charge_on      binary: 1=BATTERY_FIRST, 0=LOAD_FIRST
@@ -2827,6 +2864,10 @@ def optimise(  # noqa: C901
             # load), but STANDBY correctly models battery-at-rest while LOAD_FIRST physically
             # drains the battery. Tiny reward ensures LP always picks STANDBY when indifferent.
             c_obj[sb_base + t] -= 1e-4
+    # Reward for the energy left at the end (soc[n] is in kWh at the cells). Constant offsets
+    # do not matter to the LP, so rewarding the whole of soc[n] is the same as rewarding only
+    # what lies above the floor.
+    c_obj[soc_base + n] -= terminal_value
 
     # Equality constraints: energy balance + SoC update + initial SoC (2n+1 rows).
     # Energy balance per slot (kWh):

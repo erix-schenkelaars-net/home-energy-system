@@ -747,6 +747,104 @@ class TestComputeMaxWorthwhileChargePrice(unittest.TestCase):
         self.assertAlmostEqual(raw_roundtrip - result,
                                mod.CHARGE_GRID_MIN_MARGIN_EUR_KWH, places=6)
 
+    def test_terminal_value_is_floor_without_future_deficits(self):
+        # Last slot of the horizon: no future deficit, but the terminal value still prices it.
+        slots = [self._make_slot(spot=0.10, load_kwh=0.5, pv_kwh=0.0)]
+        result = mod.compute_max_worthwhile_charge_price(slots, [0.0], from_t=0,
+                                                         terminal_value=0.20)
+        expected = 0.20 * mod.BAT_CHARGE_EFF - mod.CHARGE_GRID_MIN_MARGIN_EUR_KWH
+        self.assertAlmostEqual(result, expected, places=6)
+
+    def test_terminal_value_does_not_lower_threshold(self):
+        slots = [
+            self._make_slot(spot=0.10, load_kwh=0.5, pv_kwh=0.0),
+            self._make_slot(spot=0.35, load_kwh=0.5, pv_kwh=0.0),
+        ]
+        base = mod.compute_max_worthwhile_charge_price(slots, [0.0, 0.0], from_t=0)
+        with_tv = mod.compute_max_worthwhile_charge_price(slots, [0.0, 0.0], from_t=0,
+                                                          terminal_value=0.01)
+        self.assertAlmostEqual(base, with_tv, places=9)
+
+
+class TestTerminalSocValue(unittest.TestCase):
+    """terminal_soc_value: what a kWh left at the cells after the horizon is worth."""
+
+    def _make_slot(self, spot, pv_kwh=0.0, load_kwh=0.5):
+        slot = mod.HourSlot(dt=datetime(2026, 5, 8, 12, 0))
+        slot.price_eur_kwh = spot
+        slot.pv_kwh = pv_kwh
+        slot.load_kwh = load_kwh
+        return slot
+
+    def test_percentile_of_deficit_prices(self):
+        slots = [self._make_slot(spot=s) for s in (0.10, 0.20, 0.30, 0.40, 0.50)]
+        slots.append(self._make_slot(spot=0.01, pv_kwh=0.9, load_kwh=0.1))  # surplus: ignored
+        ev = [0.0] * len(slots)
+        prices = sorted(s.import_price() for s in slots[:5])
+        p25 = float(mod.np.percentile(prices, mod.TERMINAL_SOC_VALUE_PERCENTILE))
+        expected = p25 * mod.BAT_DISCHARGE_EFF - mod.BAT_WEAR_EUR_KWH
+        self.assertAlmostEqual(mod.terminal_soc_value(slots, ev), expected, places=6)
+
+    def test_no_deficit_slots_gives_zero(self):
+        slots = [self._make_slot(spot=0.30, pv_kwh=0.9, load_kwh=0.1)]
+        self.assertEqual(mod.terminal_soc_value(slots, [0.0]), 0.0)
+
+    def test_never_negative(self):
+        slots = [self._make_slot(spot=-0.50)]
+        self.assertGreaterEqual(mod.terminal_soc_value(slots, [0.0]), 0.0)
+
+    def test_switch_off_gives_zero(self):
+        slots = [self._make_slot(spot=0.30)]
+        with patch.object(mod, "TERMINAL_SOC_VALUE_ENABLED", False):
+            self.assertEqual(mod.terminal_soc_value(slots, [0.0]), 0.0)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# S18: Cheap hours at the very end of the horizon (the 26 Dec 2026 case)
+# ══════════════════════════════════════════════════════════════════════════════
+def _end_of_horizon_prices():
+    # Flat 0.25 for two days, cheap 0.08 for the last three hours (day 2, 21:00-23:45).
+    # No tomorrow beyond it: only a terminal value can make charging there worthwhile.
+    return prices_make(base=0.25, cheap=0.25, peak=0.25,
+                       overrides={idx: 0.08 for idx in range(180, 192)})
+
+
+def _late_charge(slots):
+    return [s for s in slots
+            if s.dt.date() > TODAY and s.dt.hour >= 21
+            and s.action == "BATTERY_FIRST+CHARGE"]
+
+
+class TestS18TerminalValueChargesAtHorizonEnd(_ScenarioBase):
+    @classmethod
+    def setUpClass(cls):
+        cls._run(soc=20.0, rad=_build_radiation(cloud_flat(100)),
+                 prices=_end_of_horizon_prices())
+
+    def test_solver_ok(self):
+        self.assertEqual(self.st, "OK")
+
+    def test_charges_in_cheap_final_hours(self):
+        self.assertGreater(len(_late_charge(self.slots)), 0,
+                           "cheap slots at the horizon end should be used to charge")
+
+    def test_soc_constraints_respected(self):
+        self.assertGreaterEqual(self.min_soc, mod.BAT_MIN_SOC_PCT)
+        self.assertLessEqual(self.max_soc, mod.BAT_MAX_SOC_PCT)
+
+
+class TestS18bTerminalValueSwitchedOff(_ScenarioBase):
+    """With TERMINAL_SOC_VALUE=0 the old behaviour returns: no charge at the end."""
+
+    @classmethod
+    def setUpClass(cls):
+        with patch.object(mod, "TERMINAL_SOC_VALUE_ENABLED", False):
+            cls._run(soc=20.0, rad=_build_radiation(cloud_flat(100)),
+                     prices=_end_of_horizon_prices())
+
+    def test_no_charge_in_final_hours(self):
+        self.assertEqual(_late_charge(self.slots), [])
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 # S17: Tight price spread — 2 ct/kWh margin prevents base-rate grid charging
