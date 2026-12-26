@@ -3,7 +3,7 @@
 # Alerts on state changes only (no spam when container stays down).
 # Cron (sudo crontab -e on pi5new):
 #   */15 * * * *  /home/pi/docker/check-containers.sh
-#   0 7   * * *   /home/pi/docker/check-containers.sh --summary
+#   0 6   * * *   /home/pi/docker/check-containers.sh --summary   (mails only if a container is DOWN)
 
 MAILTO="${ALERT_EMAIL:-admin@example.com}"
 STATE_FILE="/home/pi/docker/.container_health_state"
@@ -132,12 +132,10 @@ fi
 # ---------------------------------------------------------------------------
 # Daily summary (--summary flag)
 # ---------------------------------------------------------------------------
-if [[ "$SUMMARY_MODE" == "--summary" ]]; then
-    if [[ ${#DOWN_NAMES[@]} -eq 0 ]]; then
-        subj="[OK] All containers healthy on ${HOST}"
-    else
-        subj="[WARN] ${#DOWN_NAMES[@]} container(s) DOWN on ${HOST}"
-    fi
+# Sends nothing when all containers are up: a daily "[OK]" mail trained the reader to stop
+# opening these mails (2026-12-26), so only a container that is still DOWN is reported.
+if [[ "$SUMMARY_MODE" == "--summary" && ${#DOWN_NAMES[@]} -gt 0 ]]; then
+    subj="[WARN] ${#DOWN_NAMES[@]} container(s) DOWN on ${HOST}"
     {
         echo "Daily container check — ${NOW}"
         echo ""
