@@ -1,0 +1,27 @@
+services:
+  navidrome:
+    # Music server (Subsonic API + web player) for the FLAC library on /mnt/music.
+    # Pinned like the other stock images; bump deliberately.
+    image: deluan/navidrome:0.66.0
+    container_name: navidrome
+    restart: unless-stopped
+    stop_grace_period: 20s          # the wrapper forwards SIGTERM; navidrome closes its SQLite database
+    network_mode: host              # web UI / Subsonic API on <pi5new>:4533
+    user: "1000:1000"               # pi: owns ./data and /mnt/music
+    entrypoint: ["/bin/sh", "/wrap/entrypoint.sh"]
+    environment:
+      - ND_MUSICFOLDER=/music
+      - ND_DATAFOLDER=/data
+      - ND_PORT=4533
+      - ND_LOGLEVEL=info
+      - ND_SCANSCHEDULE=1h          # full scan every hour, on top of the file watcher
+      - ND_ENABLEINSIGHTSCOLLECTOR=false   # no anonymous usage statistics to navidrome.org
+    volumes:
+      - ./entrypoint.sh:/wrap/entrypoint.sh:ro
+      - ./data:/data                # database, cache, artwork cache; git-ignored
+      - ./logs:/logs
+      - /etc/localtime:/etc/localtime:ro   # local time in the log: the image has no zoneinfo, so TZ= alone gives UTC
+      # The library: a one-way copy of the PC's E:\Music (the PC is master, tags are edited there).
+      # Read-only, so the server can never change a file. /mnt/music is the ext4 data partition with
+      # `nofail` in /etc/fstab: when the disk is missing the Pi still boots and the folder is just empty.
+      - /mnt/music:/music:ro

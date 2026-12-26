@@ -53,3 +53,6 @@ mosquitto/data/
 
 # zigbee2mqtt: configuration.yaml with the network key + frontend token, coordinator backup, device database
 zigbee2mqtt/data/
+
+# navidrome: database with user accounts and play history, caches
+navidrome/data/
