@@ -186,12 +186,29 @@ them).
 | `WP_OUTSIDE_MIN` / `WP_OUTSIDE_MAX` | `-40` / `50` | values outside this range are ignored |
 | `WP_OUTSIDE_FALLBACK` | `15` | assumed when there is no outside temperature at all; without a flow target the heat pump would switch off (and sit idle for 60 min). Not published to the OTThing |
 
-### Buffer valve (read-only)
+### Buffer valves (read-only)
+
+Both buffer valves hang on one Zigbee 4-relay module (since 2026-12-27): relay l2 = the thermal valve
+("R9" on the drawing, a name left from when Resol relay R9 drove it; up to ~10 min to travel), relay
+l1 = the motorised valve (up to ~20 s). ON = open, OFF = closed.
+
+| l1 motorised | l2 thermal | water |
+|---|---|---|
+| OFF | OFF | through the radiators only; the tank is bypassed |
+| OFF | ON | through the radiators, then the radiator return through the tank |
+| ON | ON | as above, plus straight from the hot supply line through the tank |
+| ON | OFF | no water through the tank, but the radiators are partly short-circuited: **do not use** |
+
+Both relays fall back to OFF after a power cut (the motorised valve then stays where it is until it
+gets power again). wp_control only logs them; it does not switch them yet. The module reports by
+itself every ~3 min, so no polling.
 
 | variable | default | meaning |
 |---|---|---|
-| `WP_VALVE_LOG` | `1` | log the return valve's state and power to `energy.buffer_valve_*` |
-| `WP_VALVE_TOPIC` | the valve's zigbee2mqtt topic | source |
+| `WP_VALVE_LOG` | `1` | log both valve states to `energy.buffer_valve_state` / `buffer_charge_valve_state` |
+| `WP_VALVE_TOPIC` | the relay module's zigbee2mqtt topic | source |
+| `WP_VALVE_RETURN_KEY` | `state_l2` | payload key of the thermal valve "R9" (-> `buffer_valve_state`) |
+| `WP_VALVE_CHARGE_KEY` | `state_l1` | payload key of the motorised valve (-> `buffer_charge_valve_state`) |
 | `WP_VALVE_STALE_S` | `660` | older than this = not written |
 
 ### Not active: morning preheat (phase 2)

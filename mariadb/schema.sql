@@ -54,15 +54,21 @@ CREATE TABLE IF NOT EXISTS `energy` (
   `resol_relay_2`                       tinyint(4)   DEFAULT NULL COMMENT '% 3-way valve glycol',
   `resol_relay_3`                       tinyint(4)   DEFAULT NULL COMMENT '% wood gasifier pump',
   `resol_relay_6`                       tinyint(4)   DEFAULT NULL COMMENT 'OLD/DEFUNCT R6 channel for the return 3-way valve: valve shorted ~2026-10, likely killed the R6 thyristor on the Resol M1, and the valve was rewired off Resol onto a Zigbee plug 2026-10-15. Resol may still log its intent here but it no longer drives the valve -- ignore for valve state; use buffer_valve_* instead',
-  -- The return 3-way valve (radiator return -> via the buffer vs direct) by its FUNCTION, not a
-  -- Resol channel name. Driven since 2026-10-15 by a Third Reality Zigbee plug (zigbee2mqtt
-  -- "230V smart switch 5 3-way retour-buffer-valve"), Resol out of the loop. wp_control is the sole
-  -- writer: each cycle it reads the plug's retained MQTT state back and upserts both here, so the
-  -- real buffer routing lands in the same 5-minute row as the resol_* hydraulics data.
-  -- power is the closed-loop confirmation: the Watts 22CX coil draws ~1.8 W energized, ~0 W not,
-  -- so a commanded ON that reads ~0 W means the valve (or plug) did not actually switch.
-  `buffer_valve_state`                  tinyint(4)   DEFAULT NULL COMMENT 'Return 3-way valve: 1=ON (energized=via buffer), 0=OFF (direct); from the Zigbee plug state',
-  `buffer_valve_power_w`                float        DEFAULT NULL COMMENT 'Measured plug power W (~1.8=energized/via buffer, ~0=not) -- confirms the valve really switched',
+  -- The buffer valves, by FUNCTION, not by Resol channel or device name. Both have been driven since
+  -- 2026-12-27 by one Zigbee 4-relay module (zigbee2mqtt "4_realais_switch_for_heating_water_valves"),
+  -- Resol out of the loop. ON = open. Both OFF: through the radiators only, the tank bypassed. Thermal
+  -- valve ON only: through the radiators, then the radiator return through the tank. Both ON: as that,
+  -- plus straight from the hot supply line through the tank. Motorised ON with thermal OFF: no flow
+  -- through the tank, only a short-circuit of the radiators -- not used. "R9" is the thermal valve's name on the
+  -- drawing, left from when Resol relay R9 drove it. wp_control is the sole writer: it caches
+  -- the module's own reports (every ~3 min) and upserts both here, so the real buffer routing lands in
+  -- the same 5-minute row as the resol_* hydraulics data. NULL = no fresh report (module silent).
+  -- From 2026-10-15 to 2026-12-27 the thermal valve sat on its own Third Reality plug
+  -- ("230V smart switch 5 3-way retour-buffer-valve"), which also metered power: buffer_valve_power_w
+  -- holds that history (Watts 22CX coil ~1.8 W energised, ~0 W not) and is no longer written.
+  `buffer_valve_state`                  tinyint(4)   DEFAULT NULL COMMENT 'Thermal valve "R9": 1=ON (open: the radiator return goes through the tank), 0=OFF (closed: tank bypassed); relay l2 of the valve module (plug 5 before 2026-12-27)',
+  `buffer_valve_power_w`                float        DEFAULT NULL COMMENT 'HISTORY ONLY (2026-10-15..12-27): old plug power W (~1.8=energized, ~0=not); not written since the relay module (no metering)',
+  `buffer_charge_valve_state`           tinyint(4)   DEFAULT NULL COMMENT 'Motorised valve: 1=ON (open: with the thermal valve also ON, hot supply water also goes straight through the tank), 0=OFF (closed); relay l1 of the valve module, since 2026-12-27',
   `resol_temp_1_c`                      float        DEFAULT NULL COMMENT 'T1 solar collector °C',
   `resol_temp_2_c`                      float        DEFAULT NULL COMMENT 'T2 tank upper-middle °C',
   `resol_temp_3_c`                      float        DEFAULT NULL COMMENT 'T3 tank lower-middle °C',

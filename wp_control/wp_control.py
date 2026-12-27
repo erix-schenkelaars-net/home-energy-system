@@ -5,7 +5,7 @@ Every cycle: setpoint (schedule + Honeywell bump) -> on/off (hysteresis) -> flow
 damped PI room compensation) -> retained MQTT to the OTThing (chMode1, chSetTemp1, roomSetpoint1,
 overrideChOn1, roomMode1, outsideTemp). pi5new owns CH enable; the Honeywell is only the bump knob.
 In live planner mode the MILP planner (wp_planner.py) decides and these rules are the fallback.
-Also: logging to energy (wp_shadow_*/wp_cmd_*, buffer_valve_*) and telemetry to HA (wp_control/state).
+Also: logging to energy (wp_shadow_*/wp_cmd_*, buffer_valve_state/buffer_charge_valve_state) and telemetry to HA (wp_control/state).
 
 How it works, the required OTThing settings and ALL knobs (WP_*) with their defaults: see README.md.
 Best effort: a DB or MQTT error must never break the loop.
@@ -691,8 +691,14 @@ def build_cfg():
         # assumption when there is no outside temperature (a moderate flow beats the heat pump off + 60 min)
         "outside_fallback": float(os.environ.get("WP_OUTSIDE_FALLBACK", "15")),
         "valve_log": os.environ.get("WP_VALVE_LOG", "1") not in ("0", "false", "False", ""),
+        # one Zigbee 4-relay module drives both buffer valves (since 2026-12-27); it reports by itself
+        # every ~3 min. Relay keys: the thermal valve ("R9" on the drawing; ON = radiator return through
+        # the tank) and the motorised valve (ON, with the thermal valve ON = hot supply also straight
+        # through the tank). See the README for the table.
         "valve_topic": os.environ.get("WP_VALVE_TOPIC",
-                                      "zigbee2mqtt/230V smart switch 5 3-way retour-buffer-valve"),
+                                      "zigbee2mqtt/4_realais_switch_for_heating_water_valves"),
+        "valve_return_key": os.environ.get("WP_VALVE_RETURN_KEY", "state_l2"),
+        "valve_charge_key": os.environ.get("WP_VALVE_CHARGE_KEY", "state_l1"),
         "valve_stale_s": int(os.environ.get("WP_VALVE_STALE_S", "660")),
         # manual override: the room thermostat sits (set by the user) at most at ovr_threshold in every
         # period; if it asks more -> someone turned it -> honour it (capped at ovr_max) for ovr_hold_s,
@@ -1008,25 +1014,23 @@ def compute_flow_target(now, outside, cfg):
     return round(max(fc["floor"], min(fc["ceil"], base + boost)), 1)
 
 
-def parse_valve(payload):
-    """PURE: a zigbee2mqtt plug payload -> (state, power_w). `state` = 1 on "ON" (energised = return
-    through the buffer), 0 on "OFF" (direct), else None. `power_w` = float or None. Fails safe to
-    (None, None) on invalid JSON / an unexpected shape, so an odd message never breaks the loop and
-    never logs a false valve state."""
+def parse_valve(payload, return_key="state_l2", charge_key="state_l1"):
+    """PURE: a zigbee2mqtt relay-module payload -> (return_state, charge_state).
+    return_state = the thermal valve "R9" (1 = ON = open = radiator return through the tank,
+    0 = closed = tank bypassed); charge_state = the motorised valve (1 = ON = open = with the thermal
+    valve also open, hot supply water also straight through the tank; 0 = closed).
+    Each is 1 on "ON", 0 on "OFF", else None. Fails safe to (None, None) on invalid JSON / an
+    unexpected shape, so an odd message never breaks the loop and never logs a false valve state."""
     try:
         d = json.loads(payload) if isinstance(payload, (str, bytes, bytearray)) else payload
     except Exception:
         return None, None
     if not isinstance(d, dict):
         return None, None
-    s = d.get("state")
-    state = 1 if s == "ON" else 0 if s == "OFF" else None
-    p = d.get("power")
-    try:
-        power = None if p is None else float(p)
-    except (TypeError, ValueError):
-        power = None
-    return state, power
+
+    def onoff(v):
+        return 1 if v == "ON" else 0 if v == "OFF" else None
+    return onoff(d.get(return_key)), onoff(d.get(charge_key))
 
 
 # ── I/O ────────────────────────────────────────────────────────────────────────────────
@@ -1351,24 +1355,25 @@ def publish_outside(temp, cfg):
                   cfg["outside_dry_run"], retain=True)
 
 
-# ── return buffer valve: read + log (phase 1 = NO control) ──────────────────────────────
-# The plug publishes state+power itself (on change/interval); a background subscription caches the
-# latest, and every cycle we poke it with a read-only /get so a stable valve also gets a fresh row.
-# We only write a fresh value (stale -> an honest NULL), so a silent/offline plug does not keep
-# writing like a frozen-but-live feed (cf. the P60 feed freeze case).
-_valve_cache = {"state": None, "power": None, "ts": None}
+# ── buffer valves: read + log (phase 1 = NO control) ────────────────────────────────────
+# The relay module publishes its relay states itself (on change and every ~3 min); a background
+# subscription caches the latest. We only write a fresh value (stale -> an honest NULL), so a
+# silent/offline module does not keep writing like a frozen-but-live feed (cf. the P60 feed freeze).
+_valve_cache = {"ret": None, "chg": None, "ts": None}
 _valve_lock = threading.Lock()
 
 
 def ensure_valve_columns(cfg):
-    """Make sure, idempotently, that energy has the buffer_valve_* columns (MariaDB ADD COLUMN IF NOT
-    EXISTS). Best effort -> log and carry on (the upsert simply fails until the columns exist)."""
+    """Make sure, idempotently, that energy has the buffer valve columns (MariaDB ADD COLUMN IF NOT
+    EXISTS). buffer_valve_power_w is kept for its history (old plug) but no longer written.
+    Best effort -> log and carry on (the upsert simply fails until the columns exist)."""
     try:
         c = mysql.connector.connect(ssl_disabled=True, connection_timeout=5, **cfg["db"])
         cur = c.cursor()
         cur.execute(f"ALTER TABLE {cfg['db_table']} "
                     f"ADD COLUMN IF NOT EXISTS `buffer_valve_state` tinyint(4) DEFAULT NULL, "
-                    f"ADD COLUMN IF NOT EXISTS `buffer_valve_power_w` float DEFAULT NULL")
+                    f"ADD COLUMN IF NOT EXISTS `buffer_valve_power_w` float DEFAULT NULL, "
+                    f"ADD COLUMN IF NOT EXISTS `buffer_charge_valve_state` tinyint(4) DEFAULT NULL")
         c.commit(); cur.close(); c.close()
         dbg("VALVE", "schema OK (buffer_valve_* aanwezig)")
     except Exception as e:
@@ -1376,23 +1381,25 @@ def ensure_valve_columns(cfg):
 
 
 def _on_valve_msg(client, userdata, msg):
-    """on_message: parse + cache de laatste geldige klepstand/power (thread-safe)."""
-    state, power = parse_valve(msg.payload)
-    if state is None and power is None:
+    """on_message: parse + cache the latest valid valve states (thread-safe)."""
+    cfg = userdata or {}
+    ret, chg = parse_valve(msg.payload, cfg.get("valve_return_key", "state_l2"),
+                           cfg.get("valve_charge_key", "state_l1"))
+    if ret is None and chg is None:
         return
     with _valve_lock:
-        if state is not None:
-            _valve_cache["state"] = state
-        if power is not None:
-            _valve_cache["power"] = power
+        if ret is not None:
+            _valve_cache["ret"] = ret
+        if chg is not None:
+            _valve_cache["chg"] = chg
         _valve_cache["ts"] = datetime.now()
 
 
 def start_valve_listener(cfg):
-    """Background MQTT client that follows the plug status topic and updates the cache. Best effort ->
+    """Background MQTT client that follows the relay-module topic and updates the cache. Best effort ->
     None on an error (the loop then runs on without valve logging)."""
     try:
-        c = mqtt_client.Client()
+        c = mqtt_client.Client(userdata=cfg)
         if cfg["mqtt_user"]:
             c.username_pw_set(cfg["mqtt_user"], cfg["mqtt_pass"])
         c.on_message = _on_valve_msg
@@ -1404,18 +1411,6 @@ def start_valve_listener(cfg):
     except Exception as e:
         dbg("VALVE", f"listener-start faalde: {e}")
         return None
-
-
-def request_valve(cfg):
-    """Poke the plug with a read-only /get so zigbee2mqtt publishes a FRESH state+power -- then a valve
-    that does not change also gets a current row every 5 min. This is NOT control (it sends no state),
-    so not gated by DRY_RUN. Best effort."""
-    try:
-        auth = {"username": cfg["mqtt_user"], "password": cfg["mqtt_pass"]} if cfg["mqtt_user"] else None
-        mqtt_publish.single(f"{cfg['valve_topic']}/get", payload='{"state":""}',
-                            hostname=cfg["broker"], port=cfg["port"], auth=auth, qos=0, retain=False)
-    except Exception as e:
-        dbg("VALVE", f"get-prik faalde: {e}")
 
 
 # ── thermostat bump listener (fast reaction to a turn of the Honeywell) ──────────────────
@@ -1649,26 +1644,27 @@ def live_room(now=None, max_age_s=90):
 
 
 def write_valve(cfg, now=None):
-    """Write the cached valve state+power into the energy bucket (sole writer of buffer_valve_*). Writes
-    NOTHING when there is no data yet, or when the last report is older than valve_stale_s (then the
-    columns stay NULL = honestly 'no fresh measurement' instead of a frozen value). Best effort."""
+    """Write the cached valve states into the energy bucket (sole writer of buffer_valve_state and
+    buffer_charge_valve_state). Writes NOTHING when there is no data yet, or when the last report is
+    older than valve_stale_s (then the columns stay NULL = honestly 'no fresh measurement' instead of a
+    frozen value). Best effort."""
     now = now or datetime.now()
     with _valve_lock:
-        state, power, ts = _valve_cache["state"], _valve_cache["power"], _valve_cache["ts"]
+        ret, chg, ts = _valve_cache["ret"], _valve_cache["chg"], _valve_cache["ts"]
     if ts is None:
-        dbg("VALVE", "nog geen plug-data ontvangen -> niets geschreven")
+        dbg("VALVE", "nog geen relais-data ontvangen -> niets geschreven")
         return
     age = (now - ts).total_seconds()
     if age > cfg["valve_stale_s"]:
-        dbg("VALVE", f"plug stil ({age:.0f}s > {cfg['valve_stale_s']}s) -> stale, niets geschreven (NULL)")
+        dbg("VALVE", f"relais stil ({age:.0f}s > {cfg['valve_stale_s']}s) -> stale, niets geschreven (NULL)")
         return
     try:
         c = mysql.connector.connect(ssl_disabled=True, connection_timeout=5, **cfg["db"])
         cur = c.cursor()
-        cur.execute(er.upsert_sql(["buffer_valve_state", "buffer_valve_power_w"], cfg["db_table"]),
-                    (er.bucket(now), state, power))
+        cur.execute(er.upsert_sql(["buffer_valve_state", "buffer_charge_valve_state"], cfg["db_table"]),
+                    (er.bucket(now), ret, chg))
         c.commit(); cur.close(); c.close()
-        dbg("VALVE", f"state={state} power={power}W (age {age:.0f}s) -> energy")
+        dbg("VALVE", f"thermisch(R9)={ret} motor={chg} (age {age:.0f}s) -> energy")
     except Exception as e:
         dbg("VALVE", f"write_valve faalde: {e}")
 
@@ -2044,7 +2040,8 @@ def main():
                 f"buitentemp = {'DROOG' if cfg['outside_dry_run'] else 'LIVE — publiceert!'}"
                 + ("" if cfg["outside_dry_run"] else "  (zorg dat de HA-P60-inlaat-publisher UIT staat!)"))
     dbg("CONF", f"klep-logging {'AAN' if cfg['valve_log'] else 'UIT'}"
-                + (f" -> energy.buffer_valve_* uit '{cfg['valve_topic']}' (ALLEEN lezen, geen besturing)"
+                + (f" -> energy.buffer_valve_state ({cfg['valve_return_key']}) + buffer_charge_valve_state "
+                   f"({cfg['valve_charge_key']}) uit '{cfg['valve_topic']}' (ALLEEN lezen, geen besturing)"
                    if cfg["valve_log"] else ""))
     dbg("CONF", f"handmatige override: thermostaat > {cfg['ovr_threshold']}°C → honoreer "
                 f"(cap {cfg['ovr_max']}°C) voor {cfg['ovr_hold_s']//60}m, dan nominaal")
@@ -2101,7 +2098,7 @@ def main():
     price_logged = None                  # log the price window once per change
     while True:
         if cfg["valve_log"]:
-            write_valve(cfg)              # write the fresh cached state (from reports + the previous /get)
+            write_valve(cfg)              # write the fresh cached states (the module reports every ~3 min)
         write_zones(cfg)                  # landing + attic (logging only)
         room, outside, sp_db, flame = read_latest(cfg)
         room_live = live_room()                      # ~5 s fresh; first choice, the DB row lags up to 5 min
@@ -2270,9 +2267,6 @@ def main():
         write_shadow(cfg, room=room, room_set=sp, outside=ot, flow_target=flow,
                      heat=heat, boost=boost, i_term=i_term, outside_rh=read_mqtt_outside_rh(cfg))
 
-        # poke the valve plug to publish a FRESH state+power for the next cycle
-        if cfg["valve_log"]:
-            request_valve(cfg)
         # wait for the next 5-min cycle OR until a bump wakes the loop (fast comfort reaction)
         if _bump_event.wait(timeout=cfg["interval"]):
             _bump_event.clear()

@@ -810,20 +810,21 @@ class TestCommandWp(unittest.TestCase):
 
 
 class TestParseValve(unittest.TestCase):
-    def test_on_maps_to_1_with_power(self):
-        self.assertEqual(wp.parse_valve('{"state":"ON","power":1.8}'), (1, 1.8))
+    """Relay module payload -> (thermal valve R9 = state_l2, motorised valve = state_l1)."""
+    def test_both_relays_map_to_1_0(self):
+        self.assertEqual(wp.parse_valve('{"state_l1":"OFF","state_l2":"ON","state_l3":"ON"}'), (1, 0))
 
-    def test_off_maps_to_0(self):
-        self.assertEqual(wp.parse_valve('{"state":"OFF","power":0}'), (0, 0.0))
+    def test_charge_on_return_on(self):
+        self.assertEqual(wp.parse_valve('{"state_l1":"ON","state_l2":"ON"}'), (1, 1))
 
-    def test_unknown_state_is_none_power_kept(self):
-        self.assertEqual(wp.parse_valve('{"state":"weird","power":2.5}'), (None, 2.5))
+    def test_unknown_or_missing_is_none(self):
+        self.assertEqual(wp.parse_valve('{"state_l1":"weird"}'), (None, None))
 
-    def test_missing_power_is_none(self):
-        self.assertEqual(wp.parse_valve('{"state":"ON"}'), (1, None))
+    def test_keys_are_configurable(self):
+        self.assertEqual(wp.parse_valve('{"state_l3":"ON","state_l4":"OFF"}', "state_l3", "state_l4"), (1, 0))
 
-    def test_bad_power_type_is_none(self):
-        self.assertEqual(wp.parse_valve('{"state":"ON","power":"n/a"}'), (1, None))
+    def test_old_plug_payload_is_ignored(self):
+        self.assertEqual(wp.parse_valve('{"state":"ON","power":1.8}'), (None, None))
 
     def test_invalid_json_is_none_none(self):
         self.assertEqual(wp.parse_valve("not json"), (None, None))
@@ -832,7 +833,7 @@ class TestParseValve(unittest.TestCase):
         self.assertEqual(wp.parse_valve("[1,2,3]"), (None, None))
 
     def test_accepts_already_parsed_dict(self):
-        self.assertEqual(wp.parse_valve({"state": "OFF", "power": 0.0}), (0, 0.0))
+        self.assertEqual(wp.parse_valve({"state_l1": "ON", "state_l2": "OFF"}), (0, 1))
 
 
 class TestTurnDown(unittest.TestCase):
@@ -1023,7 +1024,9 @@ class TestBuildCfgValve(unittest.TestCase):
         c = wp.build_cfg()
         self.assertTrue(c["valve_log"])
         self.assertEqual(c["valve_topic"],
-                         "zigbee2mqtt/230V smart switch 5 3-way retour-buffer-valve")
+                         "zigbee2mqtt/4_realais_switch_for_heating_water_valves")
+        self.assertEqual(c["valve_return_key"], "state_l2")
+        self.assertEqual(c["valve_charge_key"], "state_l1")
         self.assertEqual(c["valve_stale_s"], 660)
 
     def test_override_defaults(self):
@@ -1038,26 +1041,27 @@ class TestWriteValve(unittest.TestCase):
         self.exec = wp.mysql.connector.connect.return_value.cursor.return_value.execute
         self.exec.reset_mock()
 
-    def _set_cache(self, state, power, ts):
+    def _set_cache(self, ret, chg, ts):
         with wp._valve_lock:
-            wp._valve_cache.update(state=state, power=power, ts=ts)
+            wp._valve_cache.update(ret=ret, chg=chg, ts=ts)
 
     def test_fresh_value_is_upserted_with_own_columns(self):
         now = datetime(2026, 1, 5, 10, 3, 12)
-        self._set_cache(1, 1.8, now)                       # vers (age 0)
+        self._set_cache(1, 0, now)                         # fresh (age 0)
         wp.write_valve(wp.build_cfg(), now=now)
         self.exec.assert_called_once()
         sql, params = self.exec.call_args.args
         self.assertIn("buffer_valve_state", sql)
-        self.assertIn("buffer_valve_power_w", sql)
+        self.assertIn("buffer_charge_valve_state", sql)
+        self.assertNotIn("buffer_valve_power_w", sql)       # the relay module has no power metering
         self.assertIn("ON DUPLICATE KEY UPDATE", sql)       # writes only its own columns
-        # params = (bucket(now), state, power); bucket truncates to 10:00
+        # params = (bucket(now), return, charge); bucket truncates to 10:00
         self.assertEqual(params[0], datetime(2026, 1, 5, 10, 0))
-        self.assertEqual(params[1:], (1, 1.8))
+        self.assertEqual(params[1:], (1, 0))
 
     def test_stale_value_is_not_written(self):
         now = datetime(2026, 1, 5, 10, 3, 12)
-        self._set_cache(1, 1.8, now)
+        self._set_cache(1, 0, now)
         later = now.replace(minute=20)                      # 17 min later > 660 s
         wp.write_valve(wp.build_cfg(), now=later)
         self.exec.assert_not_called()
