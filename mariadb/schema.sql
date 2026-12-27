@@ -72,8 +72,8 @@ CREATE TABLE IF NOT EXISTS `energy` (
   -- What wp_control's buffer control (buffer_control.py) WOULD do, logged in shadow mode before it is ever
   -- allowed to switch the valves above (2026-12-27). Comparing it with the tank temperatures and prices
   -- afterwards shows whether the rules make sense. NULL = WP_BUFFER off or the cycle failed.
-  `buffer_shadow_mode`                  tinyint(4)   DEFAULT NULL COMMENT 'Buffer control (shadow): 0=normal (tank bypassed), 1=discharge (thermal valve only), 2=charge (both valves)',
-  `buffer_shadow_flow_c`                float        DEFAULT NULL COMMENT 'Flow target °C the buffer control would command while charging (NULL when not charging)',
+  `buffer_shadow_mode`                  tinyint(4)   DEFAULT NULL COMMENT 'Buffer control mode (shadow or live, WP_BUFFER): 0=normal (tank bypassed), 1=discharge (thermal valve only), 2=charge (both valves)',
+  `buffer_shadow_flow_c`                float        DEFAULT NULL COMMENT 'Flow target °C while charging: commanded when live, would-be in shadow (NULL when not charging)',
   `resol_temp_1_c`                      float        DEFAULT NULL COMMENT 'T1 solar collector °C',
   `resol_temp_2_c`                      float        DEFAULT NULL COMMENT 'T2 tank upper-middle °C',
   `resol_temp_3_c`                      float        DEFAULT NULL COMMENT 'T3 tank lower-middle °C',

@@ -133,8 +133,8 @@ class TestValves(unittest.TestCase):
     def test_charging_opens_l2_first_then_l1(self):
         st = bc.step({}, bc.LADEN, T0)
         self.assertEqual(bc.valve_targets(st, T0), (0, 1))
-        self.assertEqual(bc.valve_targets(st, T0 + timedelta(minutes=9)), (0, 1))
-        self.assertEqual(bc.valve_targets(st, T0 + timedelta(minutes=10)), (1, 1))
+        self.assertEqual(bc.valve_targets(st, T0 + timedelta(minutes=4)), (0, 1))
+        self.assertEqual(bc.valve_targets(st, T0 + timedelta(minutes=5)), (1, 1))
 
     def test_from_discharge_to_charge_l1_follows_soon(self):
         st = bc.step({}, bc.ONTLADEN, T0)

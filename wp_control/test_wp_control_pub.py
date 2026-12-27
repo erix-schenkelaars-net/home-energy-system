@@ -2178,3 +2178,53 @@ class TestBufferCycle(unittest.TestCase):
     def test_no_prices_logs_normal(self):
         wp.buffer_cycle(wp.build_cfg(), self.now, 21.0, 21.0, True, 35.0, 45.0, {})
         self.assertEqual(self.cur.execute.call_args.args[1][1:], (0, None))
+
+    def test_shadow_returns_charge_flow(self):
+        self.assertEqual(wp.buffer_cycle(wp.build_cfg(), self.now, 21.0, 21.0, True, 35.0, 45.0,
+                                         self.prices), 42.0)
+
+    def test_live_opens_thermal_valve_first(self):
+        cfg = wp.build_cfg()
+        flow = wp.buffer_cycle(cfg, self.now, 21.0, 21.0, True, 35.0, 45.0, self.prices, live=True)
+        self.assertEqual(flow, 42.0)
+        kw = wp.mqtt_publish.single.call_args
+        self.assertEqual(kw.args[0], cfg["valve_topic"] + "/set")
+        self.assertEqual(json.loads(kw.kwargs["payload"]), {"state_l1": "OFF", "state_l2": "ON"})
+        self.assertFalse(kw.kwargs["retain"])                    # a command, not a lingering state
+
+    def test_live_motor_valve_after_thermal_open_time(self):
+        cfg = wp.build_cfg()
+        wp.buffer_cycle(cfg, self.now, 21.0, 21.0, True, 35.0, 45.0, self.prices, live=True)
+        wp.buffer_cycle(cfg, self.now + timedelta(minutes=10), 21.0, 21.0, True, 35.0, 45.0,
+                        self.prices, live=True)
+        payload = json.loads(wp.mqtt_publish.single.call_args.kwargs["payload"])
+        self.assertEqual(payload, {"state_l1": "ON", "state_l2": "ON"})
+
+    def test_live_normal_closes_both(self):
+        wp.buffer_cycle(wp.build_cfg(), self.now, 21.0, 21.0, True, 35.0, 45.0, {}, live=True)
+        payload = json.loads(wp.mqtt_publish.single.call_args.kwargs["payload"])
+        self.assertEqual(payload, {"state_l1": "OFF", "state_l2": "OFF"})
+
+    def test_error_returns_none(self):
+        with patch.object(wp, "read_tank", side_effect=RuntimeError("x")):
+            self.assertIsNone(wp.buffer_cycle(wp.build_cfg(), self.now, 21.0, 21.0, True, 35.0, 45.0,
+                                              self.prices, live=True))
+        wp.mqtt_publish.single.assert_not_called()
+
+
+class TestBufferFlow(unittest.TestCase):
+    """Charging only ever raises the flow target."""
+    def test_raises(self):
+        self.assertEqual(wp.buffer_flow(35.0, 42.0), 42.0)
+
+    def test_never_lowers(self):
+        self.assertEqual(wp.buffer_flow(44.0, 42.0), 44.0)
+
+    def test_not_charging(self):
+        self.assertEqual(wp.buffer_flow(35.0, None), 35.0)
+
+
+class TestValvePayload(unittest.TestCase):
+    def test_both_keys_every_time(self):
+        self.assertEqual(json.loads(wp.valve_payload(wp.build_cfg(), 0, 1)),
+                         {"state_l1": "OFF", "state_l2": "ON"})

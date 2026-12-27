@@ -19,6 +19,10 @@ services:
       # wp_control also publishes roomSetpoint1 + overrideChOn1/roomMode1 (CH enable, 2026-10-25);
       # WP_DRY_RUN no longer applies then.
       WP_CONTROL_LIVE: "1"
+      # Buffer control LIVE (2026-12-28, first night): switches the two valve relays and raises the
+      # flow target to 42 °C while charging. Back to "shadow" + `docker compose up -d`, then switch
+      # both relays OFF by hand (shadow never touches them, so they would stay where live left them).
+      WP_BUFFER: "live"
     volumes:
       - .:/app
       - ../common:/app/common:ro

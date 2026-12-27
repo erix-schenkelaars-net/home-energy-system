@@ -4,7 +4,7 @@ PURE decision logic: no database, no MQTT. wp_control gathers the inputs every c
 valve_targets(), and (for now) only logs what it would do -- the valves are not switched (shadow mode).
 
 The hydraulics (see the wp_control README, "Buffer valves"): relay l1 = the motorised valve (~20 s),
-relay l2 = the thermal valve "R9" (up to ~10 min).
+relay l2 = the thermal valve "R9" (Watts 22CX 230NC2: opens in 75 s, closes in 3 min).
 
     mode       l1  l2  water
     NORMAAL     0   0  through the radiators only; the tank is bypassed
@@ -36,7 +36,7 @@ DEFAULTS = {
     "dis_on_gap": 3.0,       # discharge when T3 is this much warmer than the radiator return (T7)
     "dis_off_gap": 1.5,      # ... and stop below this
     "min_dwell_min": 30,     # the thermal valve is slow: keep a mode at least this long
-    "thermal_open_min": 10,  # open l2 this long before l1 when charging starts
+    "thermal_open_min": 5,   # open l2 this long before l1 (spec 75 s; 5 min = the next cycle)
     "charge_flow": 42.0,     # flow target while charging (the P60 stops itself on the old target)
 }
 
@@ -77,7 +77,7 @@ def decide(state, now, x, cfg=DEFAULTS):
       t3       tank lower-middle (T3)     t7       radiator return (T7)
       room     room temperature           sp       room setpoint
     Safety exits (tank full, room too cold, heat pump stopped, no data) leave a mode at once; a price
-    change only after min_dwell_min, because the thermal valve needs up to 10 min each way."""
+    change only after min_dwell_min, because each switch of the valves disturbs the flow (thermal valve: 75 s open, 3 min closed)."""
     prev = state.get("mode", NORMAAL)
     since = state.get("since")
     dwell_ok = since is None or now - since >= timedelta(minutes=cfg["min_dwell_min"])
