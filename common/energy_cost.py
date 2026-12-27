@@ -52,8 +52,8 @@ class FixedCosts:
 _FALLBACK_TARIFFS = [
     Tariff(date(2026, 6, 1), date(2026, 12, 31), 0.0100, 0.110848, 0.0100, True,  0.082100, 0.726799,
            0.27, 0.27, "1-jaar vast, gecheckt 2026-08-18 (saldering: export=import)"),
-    Tariff(date(2027, 1, 1), None,               0.0100, 0.110848, 0.0100, False, 0.082100, 0.726799,
-           None, None, "geen gecheckt aanbod; saldering weg, export != import"),
+    Tariff(date(2027, 1, 1), None,               0.0100, 0.106480, 0.0100, False, 0.082100, 0.745720,
+           None, None, "Powerpeers mail dec 2026: EB voorlopig (definitief in jan); saldering weg, export != import"),
 ]
 
 
