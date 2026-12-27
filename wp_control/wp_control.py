@@ -23,6 +23,7 @@ import paho.mqtt.publish as mqtt_publish
 import paho.mqtt.client as mqtt_client
 
 from common import energy_row as er   # gedeelde 5-minuten-bucket + upsert
+import buffer_control as bc           # when to charge/discharge the 1000 L tank (pure; shadow for now)
 from common.battery_alert import alert_trigger, alert_clear, alert_active   # alert_latch + HA-push
 
 # ── logging (stdout only; entrypoint tees it into /logs/debug_YYYY-MM-DD.log) ─────────────
@@ -556,6 +557,18 @@ def live_water():
     return max(vals) if vals else None
 
 
+def live_supply_return(now=None, max_age_s=120):
+    """(flow, return) of the P60 from the latest OTThing message, or (None, None) when there is none or it
+    is older than max_age_s. The age matters: on 2026-12-27 the OTThing went silent for 2 h and the last
+    values would otherwise have stood in for live ones."""
+    ts = _otev_time.get("ts")
+    now = now or datetime.now()
+    if ts is None or (now - ts).total_seconds() > max_age_s:
+        return None, None
+    num = lambda v: v if isinstance(v, (int, float)) else None
+    return num(_otev_prev.get("flow")), num(_otev_prev.get("ret"))
+
+
 def build_cfg():
     base = os.environ.get("MQTT_OTTHING_TOPIC", "otthing/CE150C/state")
     base = base[:-len("/state")] if base.endswith("/state") else base
@@ -700,6 +713,9 @@ def build_cfg():
         "valve_return_key": os.environ.get("WP_VALVE_RETURN_KEY", "state_l2"),
         "valve_charge_key": os.environ.get("WP_VALVE_CHARGE_KEY", "state_l1"),
         "valve_stale_s": int(os.environ.get("WP_VALVE_STALE_S", "660")),
+        # buffer control (2026-12-27): "shadow" = decide + log what it would do, switch nothing; "off" = skip.
+        # There is no "live" yet: switching the valves comes after a week of shadow review.
+        "buffer": os.environ.get("WP_BUFFER", "shadow").strip().lower(),
         # manual override: the room thermostat sits (set by the user) at most at ovr_threshold in every
         # period; if it asks more -> someone turned it -> honour it (capped at ovr_max) for ovr_hold_s,
         # then nominal.
@@ -1475,6 +1491,7 @@ OT_EVENT_KEYS = ("flame", "ch_mode", "fault", "slave_status", "m_maxmod", "m_ch_
                  "ru_maxmod", "ru_ch_en", "action", "suspended")
 OT_CHSET_JUMP = 3.0      # ru_ch_set creeps by the degree; only a jump (e.g. 55 -> 65) is an event
 _otev_prev = {}
+_otev_time = {"ts": None}     # when _otev_prev was last refreshed (live_supply_return checks its age)
 
 
 def ot_event_snapshot(payload):
@@ -1566,6 +1583,7 @@ def log_ot_events(payload):
     keep_chset = _otev_prev.get("ru_ch_set")
     jumped = any(c.startswith("ru_ch_set ") for c in changes)
     _otev_prev.clear(); _otev_prev.update(cur)
+    _otev_time["ts"] = datetime.now()
     if keep_chset is not None and not jumped:
         _otev_prev["ru_ch_set"] = keep_chset
 
@@ -1709,6 +1727,74 @@ def write_shadow(cfg, room, room_set, outside, flow_target, heat=None, boost=Non
         c.commit(); cur.close(); c.close()
     except Exception as e:
         dbg("SHADOW", f"write_shadow faalde: {e}")
+
+
+# ── buffer control: shadow (decide + log, switch nothing) ──────────────────────────────────
+_buf_state = {"mode": bc.NORMAAL, "since": None, "l2_since": None}
+
+
+def read_tank(cfg, now=None, max_age_s=900):
+    """Tank and radiator-return temperatures from the newest energy row that has them (read_resol writes
+    them every 5 min) -> dict t3/t4/t6/t7, or all None when that row is older than max_age_s or on an error.
+    Reading the newest row is fine; only writing to it would be the bug (see CLAUDE.md)."""
+    none = {"t3": None, "t4": None, "t6": None, "t7": None}
+    try:
+        c = mysql.connector.connect(ssl_disabled=True, connection_timeout=5, **cfg["db"])
+        cur = c.cursor()
+        cur.execute(f"SELECT ts, resol_temp_3_c, resol_temp_4_c, resol_temp_6_c, resol_temp_7_c "
+                    f"FROM {cfg['db_table']} WHERE resol_temp_3_c IS NOT NULL ORDER BY ts DESC LIMIT 1")
+        row = cur.fetchone()
+        cur.close(); c.close()
+    except Exception as e:
+        dbg("BUFFER", f"read_tank faalde: {e}")
+        return none
+    now = now or datetime.now()
+    if not row or (now - row[0]).total_seconds() > max_age_s:
+        return none
+    r = lambda v: None if v is None else round(float(v), 1)
+    return {"t3": r(row[1]), "t4": r(row[2]), "t6": r(row[3]), "t7": r(row[4])}
+
+
+def ensure_buffer_columns(cfg):
+    """Idempotent: the buffer shadow columns in energy. Best effort."""
+    try:
+        c = mysql.connector.connect(ssl_disabled=True, connection_timeout=5, **cfg["db"])
+        cur = c.cursor()
+        cur.execute(f"ALTER TABLE {cfg['db_table']} "
+                    f"ADD COLUMN IF NOT EXISTS `buffer_shadow_mode` tinyint(4) DEFAULT NULL, "
+                    f"ADD COLUMN IF NOT EXISTS `buffer_shadow_flow_c` float DEFAULT NULL")
+        c.commit(); cur.close(); c.close()
+        dbg("BUFFER", "schema OK (buffer_shadow_mode + buffer_shadow_flow_c aanwezig)")
+    except Exception as e:
+        dbg("BUFFER", f"ensure_buffer_columns faalde: {e}")
+
+
+def buffer_cycle(cfg, now, room, sp, running, planned_flow, flow_cap, prices):
+    """Decide the buffer mode for this cycle and log it (shadow: the valves are NOT switched).
+    Writes energy.buffer_shadow_mode (0 normal, 1 discharge, 2 charge) and, while charging, the flow
+    target it would command (buffer_shadow_flow_c). Best effort: an error is logged, never raised."""
+    try:
+        supply, ret = live_supply_return(now)
+        tank = read_tank(cfg, now)
+        pv = bc.price_view(prices, now)
+        x = dict(pv=pv, running=running, supply=supply, ret=ret, t3=tank["t3"], t7=tank["t7"], room=room, sp=sp)
+        mode, why = bc.decide(_buf_state, now, x)
+        bc.step(_buf_state, mode, now)
+        l1, l2 = bc.valve_targets(_buf_state, now)
+        flow = bc.charge_flow(planned_flow, flow_cap) if mode == bc.LADEN else None
+        ptxt = "geen prijzen" if pv is None else (f"prijs {pv['now']:.3f} (goedkoop<={pv['cheap_max']:.3f}, "
+                                                    f"duur>={pv['exp_min']:.3f}, spreiding {pv['spread']:.3f})")
+        dbg("BUFFER", f"[SCHADUW] {mode} — {why} | zou L1={l1} L2={l2}"
+                      + (f" aanvoer {flow}°C" if flow is not None else "")
+                      + f" | T3={tank['t3']} T4={tank['t4']} T6={tank['t6']} T7={tank['t7']} "
+                        f"aanvoer={supply} retour={ret} draait={running} | {ptxt}")
+        c = mysql.connector.connect(ssl_disabled=True, connection_timeout=5, **cfg["db"])
+        cur = c.cursor()
+        cur.execute(er.upsert_sql(["buffer_shadow_mode", "buffer_shadow_flow_c"], cfg["db_table"]),
+                    (er.bucket(now), bc.MODE_CODE[mode], flow))
+        c.commit(); cur.close(); c.close()
+    except Exception as e:
+        dbg("BUFFER", f"buffer_cycle faalde: {type(e).__name__}: {e}")
 
 
 def ensure_plan_columns(cfg):
@@ -2063,6 +2149,15 @@ def main():
         ensure_valve_columns(cfg)
         start_valve_listener(cfg)
     ensure_shadow_columns(cfg)           # shadow comparison with the OTThing (DRY)
+    if cfg["buffer"] == "shadow":
+        ensure_buffer_columns(cfg)
+        d = bc.DEFAULTS
+        dbg("CONF", f"BUFFER = SCHADUW (beslist + logt, schakelt de kleppen NIET) | goedkoop/duur = "
+                    f"{d['cheap_q']}/{d['exp_q']} kwartieren van {d['window_h']}u, spreiding >= €{d['min_spread']:g} | "
+                    f"laden tot retour >= aanvoer-{d['full_gap']:g}, aanvoer {d['charge_flow']:g}°C | "
+                    f"ontladen bij T3 >= T7+{d['dis_on_gap']:g} | min. {d['min_dwell_min']} min per stand")
+    elif cfg["buffer"] != "off":
+        dbg("CONF", f"WP_BUFFER={cfg['buffer']!r} onbekend -> buffer-regeling UIT (alleen 'shadow' of 'off')")
     if cfg["planner"] in ("shadow", "live"):
         ensure_plan_columns(cfg)
         import wp_planner
@@ -2246,6 +2341,11 @@ def main():
                 else:
                     dbg("PLAN", "-> TERUGVAL: regel-gebaseerde beslissing")
         command_wp(cfg, heat, flow, sp_cmd)
+        if cfg["buffer"] == "shadow":
+            today = now.date()
+            prices = {**read_day_prices(cfg, today), **read_day_prices(cfg, today + timedelta(days=1))}
+            buffer_cycle(cfg, now, room, sp, planned["running"] if planned is not None else running,
+                         flow if heat else None, (planned or {}).get("flow_cap", cfg["flow_cap"]), prices)
         # this cycle's planner heat: if the next cycle opens a bump, the cap does not drop below it
         ovr_state["last_q"] = None if planned is None else (planned["q"] if planned["heat"] else 0.0)
         save_state(ovr_state, heat_state, i_state, datetime.now())

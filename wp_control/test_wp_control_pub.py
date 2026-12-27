@@ -2118,3 +2118,63 @@ class TestPriceOverlay(unittest.TestCase):
             [(t, 0.25), (t + timedelta(minutes=15), None)]
         self.assertEqual(wp.read_day_prices(wp.build_cfg(), self.DAY.date()), {t: 0.25})
 
+
+
+class TestLiveSupplyReturn(unittest.TestCase):
+    """The P60 flow/return for the buffer control: only from a fresh OTThing message."""
+    def setUp(self):
+        self.now = datetime(2026, 12, 28, 3, 7)
+        wp._otev_prev.clear(); wp._otev_prev.update(flow=36.2, ret=31.0)
+
+    def test_fresh_message_is_used(self):
+        wp._otev_time["ts"] = self.now - timedelta(seconds=10)
+        self.assertEqual(wp.live_supply_return(self.now), (36.2, 31.0))
+
+    def test_stale_message_is_none(self):          # 2026-12-27: OTThing silent for 2 h
+        wp._otev_time["ts"] = self.now - timedelta(minutes=5)
+        self.assertEqual(wp.live_supply_return(self.now), (None, None))
+
+    def test_no_message_yet_is_none(self):
+        wp._otev_time["ts"] = None
+        self.assertEqual(wp.live_supply_return(self.now), (None, None))
+
+
+class TestReadTank(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime(2026, 12, 28, 3, 7)
+        self.cur = wp.mysql.connector.connect.return_value.cursor.return_value
+
+    def test_fresh_row_is_rounded(self):
+        self.cur.fetchone.return_value = (self.now - timedelta(minutes=4), 22.04, 20.0, 27.96, 30.5)
+        self.assertEqual(wp.read_tank(wp.build_cfg(), self.now), {"t3": 22.0, "t4": 20.0, "t6": 28.0, "t7": 30.5})
+
+    def test_old_row_is_all_none(self):
+        self.cur.fetchone.return_value = (self.now - timedelta(minutes=20), 22.0, 20.0, 28.0, 30.5)
+        self.assertEqual(set(wp.read_tank(wp.build_cfg(), self.now).values()), {None})
+
+
+class TestBufferCycle(unittest.TestCase):
+    """Shadow: decides and writes buffer_shadow_*, never publishes anything to the valves."""
+    def setUp(self):
+        self.now = datetime(2026, 12, 28, 3, 7)
+        self.cur = wp.mysql.connector.connect.return_value.cursor.return_value
+        self.cur.execute.reset_mock(); wp.mqtt_publish.single.reset_mock()
+        self.cur.fetchone.return_value = (self.now - timedelta(minutes=2), 22.0, 20.0, 24.0, 30.0)
+        wp._otev_prev.clear(); wp._otev_prev.update(flow=36.0, ret=31.0)
+        wp._otev_time["ts"] = self.now - timedelta(seconds=5)
+        wp._buf_state.clear(); wp._buf_state.update(mode="NORMAAL", since=None, l2_since=None)
+        q = datetime(2026, 12, 28, 3, 0)
+        self.prices = {q + timedelta(minutes=15 * i): (0.18 if i < 16 else 0.40 if 56 <= i < 72 else 0.25)
+                       for i in range(104)}
+
+    def test_cheap_quarter_logs_charge_without_switching(self):
+        wp.buffer_cycle(wp.build_cfg(), self.now, 21.0, 21.0, True, 35.0, 45.0, self.prices)
+        sql, params = self.cur.execute.call_args.args
+        self.assertIn("buffer_shadow_mode", sql)
+        self.assertEqual(params[1:], (2, 42.0))                  # LADEN, raised flow
+        wp.mqtt_publish.single.assert_not_called()               # shadow: nothing sent to the relays
+        self.assertEqual(wp._buf_state["mode"], "LADEN")
+
+    def test_no_prices_logs_normal(self):
+        wp.buffer_cycle(wp.build_cfg(), self.now, 21.0, 21.0, True, 35.0, 45.0, {})
+        self.assertEqual(self.cur.execute.call_args.args[1][1:], (0, None))

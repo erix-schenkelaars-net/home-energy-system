@@ -211,6 +211,34 @@ itself every ~3 min, so no polling.
 | `WP_VALVE_CHARGE_KEY` | `state_l1` | payload key of the motorised valve (-> `buffer_charge_valve_state`) |
 | `WP_VALVE_STALE_S` | `660` | older than this = not written |
 
+### Buffer control (shadow)
+
+`buffer_control.py` decides every cycle whether to charge the tank with heat-pump heat, use it, or leave
+it alone; wp_control logs that as `[BUFFER] [SCHADUW] ...` and in `energy.buffer_shadow_mode` (0 normal,
+1 discharge, 2 charge) and `buffer_shadow_flow_c` (the flow target it would command while charging).
+**It switches nothing yet**: after a week of shadow log the rules get reviewed before going live.
+
+Why it can pay (December 2026): heat-pump heat costs ~€0.06/kWh, gas heat for the hot water ~€0.19/kWh
+(€1.69/m³), and the tank preheats the hot water through its coil. Its loss (~5-7 W/K) goes into an
+unheated bedroom, so it is not wasted in winter.
+
+- **Charge** (l2 first, l1 after 10 min): the current quarter is among the cheapest 16 of the next 24 h,
+  the cheap and the expensive block differ by at least €0.10/kWh, the heat pump runs, the room is no more
+  than 0.3 K below its setpoint, and the tank middle (T3) is at least 5 K below the supply. Stops at once
+  when the return comes within 3 K of the supply (tank full), the heat pump stops or the room gets too
+  cold. The flow target is raised to 42 °C (capped): on the cold tank water the P60 otherwise overshoots
+  its target and stops itself, as in the charge test of 2026-12-11.
+- **Discharge** (l2 only): the quarter is among the 16 most expensive and T3 is at least 3 K above the
+  radiator return (T7); stops below 1.5 K.
+- A mode is kept at least 30 min (the thermal valve needs up to 10 min each way); the safety stops above
+  do not wait. l1 on with l2 off never comes out of it.
+- Inputs: the P60 flow/return from the OTThing (only when under 2 min old), T3/T4/T6/T7 from the newest
+  energy row (only when under 15 min old), the quarter prices from `battery_schedule`.
+
+| variable | default | meaning |
+|---|---|---|
+| `WP_BUFFER` | `shadow` | `shadow` = decide + log; `off` = skip. There is no `live` yet |
+
 ### Not active: morning preheat (phase 2)
 
 `compute_flow_target` exists but is not in the loop, so these settings currently do nothing:
