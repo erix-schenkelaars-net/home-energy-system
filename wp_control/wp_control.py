@@ -716,6 +716,10 @@ def build_cfg():
         # buffer control (2026-12-27): "shadow" = decide + log what it would do, switch nothing; "off" = skip.
         # There is no "live" yet: switching the valves comes after a week of shadow review.
         "buffer": os.environ.get("WP_BUFFER", "shadow").strip().lower(),
+        # the plug that feeds the P60 control unit: its power shows whether the circulation pump runs
+        # (~48 W running, ~2 W stopped). Unset = unknown, the buffer control then does not check the pump.
+        "pump_topic": os.environ.get("WP_PUMP_TOPIC", "").strip(),
+        "pump_stale_s": int(os.environ.get("WP_PUMP_STALE_S", "1800")),
         # manual override: the room thermostat sits (set by the user) at most at ovr_threshold in every
         # period; if it asks more -> someone turned it -> honour it (capped at ovr_max) for ovr_hold_s,
         # then nominal.
@@ -1729,6 +1733,55 @@ def write_shadow(cfg, room, room_set, outside, flow_target, heat=None, boost=Non
         dbg("SHADOW", f"write_shadow faalde: {e}")
 
 
+# ── P60 circulation pump (power of its control plug) ──────────────────────────────────────
+_pump_cache = {"w": None, "ts": None}
+_pump_lock = threading.Lock()
+
+
+def parse_power(payload):
+    """The 'power' field (W) of a zigbee2mqtt plug message, or None."""
+    try:
+        v = json.loads(payload).get("power")
+        return None if v is None else float(v)
+    except Exception:
+        return None
+
+
+def _on_pump_msg(client, userdata, msg):
+    w = parse_power(msg.payload)
+    if w is not None:
+        with _pump_lock:
+            _pump_cache["w"], _pump_cache["ts"] = w, datetime.now()
+
+
+def start_pump_listener(cfg):
+    """Background MQTT client on the P60 plug topic. Best effort -> None on an error."""
+    try:
+        c = mqtt_client.Client()
+        if cfg["mqtt_user"]:
+            c.username_pw_set(cfg["mqtt_user"], cfg["mqtt_pass"])
+        c.on_message = _on_pump_msg
+        c.on_connect = lambda cl, u, f, rc, *a: cl.subscribe(cfg["pump_topic"])
+        c.connect(cfg["broker"], cfg["port"], 30)
+        c.loop_start()
+        dbg("PUMP", f"luistert op '{cfg['pump_topic']}'")
+        return c
+    except Exception as e:
+        dbg("PUMP", f"listener-start faalde: {e}")
+        return None
+
+
+def pump_state(cfg, now=None):
+    """(watts, running) of the P60 circulation pump: running = watts > pump_min_w; (None, None) when unknown
+    or older than pump_stale_s (the plug reports on change, so a steady pump can be quiet for a while)."""
+    with _pump_lock:
+        w, ts = _pump_cache["w"], _pump_cache["ts"]
+    now = now or datetime.now()
+    if w is None or ts is None or (now - ts).total_seconds() > cfg["pump_stale_s"]:
+        return None, None
+    return w, w > bc.DEFAULTS["pump_min_w"]
+
+
 # ── buffer control: shadow (decide + log) or live (also switch the valves + raise the flow) ──
 _buf_state = {"mode": bc.NORMAAL, "since": None, "l2_since": None}
 
@@ -1762,9 +1815,10 @@ def ensure_buffer_columns(cfg):
         cur = c.cursor()
         cur.execute(f"ALTER TABLE {cfg['db_table']} "
                     f"ADD COLUMN IF NOT EXISTS `buffer_shadow_mode` tinyint(4) DEFAULT NULL, "
-                    f"ADD COLUMN IF NOT EXISTS `buffer_shadow_flow_c` float DEFAULT NULL")
+                    f"ADD COLUMN IF NOT EXISTS `buffer_shadow_flow_c` float DEFAULT NULL, "
+                    f"ADD COLUMN IF NOT EXISTS `wp_pump_power_w` float DEFAULT NULL")
         c.commit(); cur.close(); c.close()
-        dbg("BUFFER", "schema OK (buffer_shadow_mode + buffer_shadow_flow_c aanwezig)")
+        dbg("BUFFER", "schema OK (buffer_shadow_mode + buffer_shadow_flow_c + wp_pump_power_w aanwezig)")
     except Exception as e:
         dbg("BUFFER", f"ensure_buffer_columns faalde: {e}")
 
@@ -1778,20 +1832,33 @@ def valve_payload(cfg, l1, l2):
 
 def buffer_cycle(cfg, now, room, sp, running, planned_flow, flow_cap, prices, live=False):
     """Decide the buffer mode for this cycle and log it. Shadow: the valves are NOT switched. Live: the
-    relays get the targets every cycle (not retained, a command) and the caller raises the flow target
-    to the returned charge flow. Writes energy.buffer_shadow_mode (0 normal, 1 discharge, 2 charge) and,
-    while charging, the flow target (buffer_shadow_flow_c) -- in live mode what was really commanded.
-    Returns the charge flow (°C) while charging, else None. Best effort: an error is logged, never
-    raised, and then returns None (no raise of the flow)."""
+    relays get the targets every cycle (not retained, a command) and the caller applies the returned flow
+    target. Writes energy.buffer_shadow_mode (0 normal, 1 discharge, 2 charge, 3 pre-discharge), the flow
+    target while charging or pre-discharging (buffer_shadow_flow_c; in live mode what was commanded) and
+    the P60 pump plug power (wp_pump_power_w).
+    Returns (mode, flow): flow = the charge flow while charging (only ever raises), the lowered flow while
+    pre-discharging (only ever lowers), else None. Best effort: an error is logged, never raised, and then
+    returns (NORMAAL, None) -- the flow is left alone."""
     try:
         supply, ret = live_supply_return(now)
         tank = read_tank(cfg, now)
         pv = bc.price_view(prices, now)
-        x = dict(pv=pv, running=running, supply=supply, ret=ret, t3=tank["t3"], t7=tank["t7"], room=room, sp=sp)
+        pump_w, pump = pump_state(cfg, now)
+        x = dict(pv=pv, running=running, supply=supply, ret=ret, t3=tank["t3"], t6=tank["t6"], t7=tank["t7"],
+                 room=room, sp=sp, pump=pump)
         mode, why = bc.decide(_buf_state, now, x)
+        if mode != bc.VOORONTLADEN:
+            _buf_state["pre_flow"] = None
         bc.step(_buf_state, mode, now)
         l1, l2 = bc.valve_targets(_buf_state, now)
-        flow = bc.charge_flow(planned_flow, flow_cap) if mode == bc.LADEN else None
+        if mode == bc.LADEN:
+            flow = bc.charge_flow(planned_flow, flow_cap)
+        elif mode == bc.VOORONTLADEN:
+            top = tank["t6"] if tank["t6"] is not None else tank["t3"]
+            flow = bc.pre_flow(planned_flow, top, _buf_state.get("pre_flow"))
+            _buf_state["pre_flow"] = flow
+        else:
+            flow = None
         ptxt = "geen prijzen" if pv is None else (f"prijs {pv['now']:.3f} (goedkoop<={pv['cheap_max']:.3f}, "
                                                     f"duur>={pv['exp_min']:.3f}, spreiding {pv['spread']:.3f})")
         with _valve_lock:
@@ -1800,18 +1867,18 @@ def buffer_cycle(cfg, now, room, sp, running, planned_flow, flow_cap, prices, li
                        f"[SCHADUW] {mode} — {why} | zou L1={l1} L2={l2}")
                       + (f" aanvoer {flow}°C" if flow is not None else "")
                       + f" | T3={tank['t3']} T4={tank['t4']} T6={tank['t6']} T7={tank['t7']} "
-                        f"aanvoer={supply} retour={ret} draait={running} | {ptxt}")
+                        f"aanvoer={supply} retour={ret} draait={running} pomp={pump_w}W | {ptxt}")
         if live:
             _mqtt_publish(f"{cfg['valve_topic']}/set", valve_payload(cfg, l1, l2), cfg, False)
         c = mysql.connector.connect(ssl_disabled=True, connection_timeout=5, **cfg["db"])
         cur = c.cursor()
-        cur.execute(er.upsert_sql(["buffer_shadow_mode", "buffer_shadow_flow_c"], cfg["db_table"]),
-                    (er.bucket(now), bc.MODE_CODE[mode], flow))
+        cur.execute(er.upsert_sql(["buffer_shadow_mode", "buffer_shadow_flow_c", "wp_pump_power_w"], cfg["db_table"]),
+                    (er.bucket(now), bc.MODE_CODE[mode], flow, pump_w))
         c.commit(); cur.close(); c.close()
-        return flow
+        return mode, flow
     except Exception as e:
         dbg("BUFFER", f"buffer_cycle faalde: {type(e).__name__}: {e}")
-        return None
+        return bc.NORMAAL, None
 
 
 def buffer_flow(flow, charge_flow):
@@ -2172,6 +2239,8 @@ def main():
     if cfg["valve_log"]:
         ensure_valve_columns(cfg)
         start_valve_listener(cfg)
+    if cfg["pump_topic"]:
+        start_pump_listener(cfg)
     ensure_shadow_columns(cfg)           # shadow comparison with the OTThing (DRY)
     if cfg["buffer"] in ("shadow", "live"):
         ensure_buffer_columns(cfg)
@@ -2181,7 +2250,7 @@ def main():
         dbg("CONF", f"BUFFER = {what} | goedkoop/duur = "
                     f"{d['cheap_q']}/{d['exp_q']} kwartieren van {d['window_h']}u, spreiding >= €{d['min_spread']:g} | "
                     f"laden tot retour >= aanvoer-{d['full_gap']:g}, aanvoer {d['charge_flow']:g}°C | "
-                    f"ontladen bij T3 >= T7+{d['dis_on_gap']:g} | min. {d['min_dwell_min']} min per stand")
+                    f"ontladen bij T6 >= T7+{d['t7_offset']:g}+{d['dis_on_gap']:g}, stop bij winst < {d['dis_gain_min']:g} K | voorontladen {d['pre_h']:g}u..{d['pre_end_min']}min voor goedkoop, aanvoer T6-{d['pre_flow_gap']:g} (min {d['flow_min']:g}) | pomp: {cfg['pump_topic'] or 'onbekend'} | min. {d['min_dwell_min']} min per stand")
     elif cfg["buffer"] != "off":
         dbg("CONF", f"WP_BUFFER={cfg['buffer']!r} onbekend -> buffer-regeling UIT (alleen 'live', 'shadow' of 'off')")
     if cfg["planner"] in ("shadow", "live"):
@@ -2370,13 +2439,15 @@ def main():
             # before command_wp: in live mode charging raises the flow target sent this very cycle
             today = now.date()
             prices = {**read_day_prices(cfg, today), **read_day_prices(cfg, today + timedelta(days=1))}
-            cflow = buffer_cycle(cfg, now, room, sp, planned["running"] if planned is not None else running,
-                                 flow if heat else None, (planned or {}).get("flow_cap", cfg["flow_cap"]),
-                                 prices, live=cfg["buffer"] == "live")
+            bmode, bflow = buffer_cycle(cfg, now, room, sp, planned["running"] if planned is not None else running,
+                                        flow if heat else None, (planned or {}).get("flow_cap", cfg["flow_cap"]),
+                                        prices, live=cfg["buffer"] == "live")
             if cfg["buffer"] == "live" and heat:
-                flow0, flow = flow, buffer_flow(flow, cflow)
+                flow0 = flow
+                flow = buffer_flow(flow, bflow) if bmode == bc.LADEN else \
+                    (min(flow, bflow) if bmode == bc.VOORONTLADEN and bflow is not None else flow)
                 if flow != flow0:
-                    dbg("BUFFER", f"[LIVE] laden: aanvoer {flow0} -> {flow}°C")
+                    dbg("BUFFER", f"[LIVE] {bmode.lower()}: aanvoer {flow0} -> {flow}°C")
                     heat_state["flow"] = flow
         command_wp(cfg, heat, flow, sp_cmd)
         # this cycle's planner heat: if the next cycle opens a bump, the cap does not drop below it

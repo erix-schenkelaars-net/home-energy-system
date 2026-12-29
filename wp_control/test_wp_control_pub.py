@@ -2171,22 +2171,22 @@ class TestBufferCycle(unittest.TestCase):
         wp.buffer_cycle(wp.build_cfg(), self.now, 21.0, 21.0, True, 35.0, 45.0, self.prices)
         sql, params = self.cur.execute.call_args.args
         self.assertIn("buffer_shadow_mode", sql)
-        self.assertEqual(params[1:], (2, 42.0))                  # LADEN, raised flow
+        self.assertEqual(params[1:3], (2, 42.0))                 # LADEN, raised flow
         wp.mqtt_publish.single.assert_not_called()               # shadow: nothing sent to the relays
         self.assertEqual(wp._buf_state["mode"], "LADEN")
 
     def test_no_prices_logs_normal(self):
         wp.buffer_cycle(wp.build_cfg(), self.now, 21.0, 21.0, True, 35.0, 45.0, {})
-        self.assertEqual(self.cur.execute.call_args.args[1][1:], (0, None))
+        self.assertEqual(self.cur.execute.call_args.args[1][1:3], (0, None))
 
     def test_shadow_returns_charge_flow(self):
         self.assertEqual(wp.buffer_cycle(wp.build_cfg(), self.now, 21.0, 21.0, True, 35.0, 45.0,
-                                         self.prices), 42.0)
+                                         self.prices), ("LADEN", 42.0))
 
     def test_live_opens_thermal_valve_first(self):
         cfg = wp.build_cfg()
-        flow = wp.buffer_cycle(cfg, self.now, 21.0, 21.0, True, 35.0, 45.0, self.prices, live=True)
-        self.assertEqual(flow, 42.0)
+        mode, flow = wp.buffer_cycle(cfg, self.now, 21.0, 21.0, True, 35.0, 45.0, self.prices, live=True)
+        self.assertEqual((mode, flow), ("LADEN", 42.0))
         kw = wp.mqtt_publish.single.call_args
         self.assertEqual(kw.args[0], cfg["valve_topic"] + "/set")
         self.assertEqual(json.loads(kw.kwargs["payload"]), {"state_l1": "OFF", "state_l2": "ON"})
@@ -2207,9 +2207,31 @@ class TestBufferCycle(unittest.TestCase):
 
     def test_error_returns_none(self):
         with patch.object(wp, "read_tank", side_effect=RuntimeError("x")):
-            self.assertIsNone(wp.buffer_cycle(wp.build_cfg(), self.now, 21.0, 21.0, True, 35.0, 45.0,
-                                              self.prices, live=True))
+            self.assertEqual(wp.buffer_cycle(wp.build_cfg(), self.now, 21.0, 21.0, True, 35.0, 45.0,
+                                             self.prices, live=True), ("NORMAAL", None))
         wp.mqtt_publish.single.assert_not_called()
+
+
+class TestPump(unittest.TestCase):
+    def setUp(self):
+        self.cfg = wp.build_cfg(); self.now = datetime(2026, 12, 28, 22, 0)
+
+    def test_parse_power(self):
+        self.assertEqual(wp.parse_power(b'{"power": 48, "state": "ON"}'), 48.0)
+        self.assertIsNone(wp.parse_power(b'{"state": "ON"}'))
+        self.assertIsNone(wp.parse_power(b'not json'))
+
+    def test_running_above_threshold(self):
+        wp._pump_cache.update(w=48.0, ts=self.now - timedelta(minutes=5))
+        self.assertEqual(wp.pump_state(self.cfg, self.now), (48.0, True))
+
+    def test_stopped_below_threshold(self):
+        wp._pump_cache.update(w=2.0, ts=self.now - timedelta(minutes=5))
+        self.assertEqual(wp.pump_state(self.cfg, self.now), (2.0, False))
+
+    def test_stale_is_unknown(self):
+        wp._pump_cache.update(w=48.0, ts=self.now - timedelta(hours=1))
+        self.assertEqual(wp.pump_state(self.cfg, self.now), (None, None))
 
 
 class TestBufferFlow(unittest.TestCase):

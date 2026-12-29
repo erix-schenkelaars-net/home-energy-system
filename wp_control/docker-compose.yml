@@ -23,6 +23,8 @@ services:
       # flow target to 42 °C while charging. Back to "shadow" + `docker compose up -d`, then switch
       # both relays OFF by hand (shadow never touches them, so they would stay where live left them).
       WP_BUFFER: "live"
+      # P60 control plug: its power shows whether the circulation pump runs (~48 W on, ~2 W off).
+      WP_PUMP_TOPIC: "zigbee2mqtt/230V smart switch 6 WP control"
     volumes:
       - .:/app
       - ../common:/app/common:ro

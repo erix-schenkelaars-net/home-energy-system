@@ -234,12 +234,31 @@ unheated bedroom, so it is not wasted in winter.
 
 - **Charge** (l2 first, l1 one cycle = 5 min later; the thermal valve is open after 75 s): the current quarter is among the cheapest 16 of the next 24 h,
   the cheap and the expensive block differ by at least €0.10/kWh, the heat pump runs, the room is no more
-  than 0.3 K below its setpoint, and the tank middle (T3) is at least 5 K below the supply. Stops at once
-  when the return comes within 3 K of the supply (tank full), the heat pump stops or the room gets too
-  cold. The flow target is raised to 42 °C (capped): on the cold tank water the P60 otherwise overshoots
+  than 0.3 K below its setpoint, and the tank middle (T3) is at least 5 K below the supply. Stops when the return comes within 3 K of the supply (tank full; judged only from
+  10 min after the start, once l1 is open and the water goes through the tank -- on 2026-12-29 the first
+  cycle saw warm radiator water and stopped eight tries), and at once when the heat pump stops or the room
+  gets too cold. The flow target is raised to 42 °C (capped): on the cold tank water the P60 otherwise overshoots
   its target and stops itself, as in the charge test of 2026-12-11.
-- **Discharge** (l2 only): the quarter is among the 16 most expensive and T3 is at least 3 K above the
-  radiator return (T7); stops below 1.5 K.
+- **Discharge** (l2 only): the quarter is among the 16 most expensive and the tank top (T6) is at least 2 K
+  above the real radiator return. The return enters the tank at the bottom and leaves at the top, so the
+  P60 inlet then reads ~T6 (seen 2026-12-28). T7 sits on the return before the tank but reads ~2.3 K low
+  against the P60 inlet with the valves closed (mean of 20-27 Dec, sd 0.6), so `t7_offset` corrects it.
+  Stops when T6 is less than 0.5 K above the corrected T7, or -- 5 min after opening -- when the P60 inlet
+  is less than 0.5 K above it (the tank adds nothing measurable any more). The first rule (T3 vs the raw T7)
+  stopped after 15 min twice on 2026-12-28. Lesson of that evening: a tank at ~37 °C is barely warmer than a
+  loop at 35-37 °C, so each discharge gave only ~1 kWh; it pays only when the tank is clearly hotter.
+- **Pre-discharge** (`VOORONTLADEN`, l2 only, 2026-12-28): between 3 h and 1 h before a cheap block (no
+  expensive quarter in between, the spread worth it), while the heat pump runs and T6 is at least 1 K above
+  the real return (the lowered target widens the gap itself; 2 K missed the window on 2026-12-29). The flow target is lowered step by step (1 K per cycle) to T6 - 3 °C, not below 28 °C, so
+  the radiator return comes back colder and takes the tank's low leftover heat (~30-36 °C) into the house.
+  Two gains: the P60 makes less heat in the hours before the cheap block, and charging then starts on a
+  cold tank (COP ~4.4 on a 21 °C tank, lower on a 33 °C one). Stops like discharging, when the room falls
+  0.3 K below its setpoint, when the circulation pump stands still, and 1 h before the cheap block: a P60
+  that stops on the lowered target locks out for ~60 min and must be free again when charging starts.
+- **Pump:** heat only moves through the tank while the P60 circulation pump runs, and the P60 sometimes
+  stops it in standby. Its control plug (`WP_PUMP_TOPIC`) draws ~48 W with the pump running, ~2 W without;
+  above 10 W counts as running. Logged in `energy.wp_pump_power_w`. A discharge or pre-discharge that sees
+  the pump stopped 5 min after opening leaves at once.
 - A mode is kept at least 30 min (no flapping of the valves around a price threshold); the safety stops above
   do not wait. l1 on with l2 off never comes out of it.
 - Inputs: the P60 flow/return from the OTThing (only when under 2 min old), T3/T4/T6/T7 from the newest
@@ -248,6 +267,8 @@ unheated bedroom, so it is not wasted in winter.
 | variable | default | meaning |
 |---|---|---|
 | `WP_BUFFER` | `shadow` | `live` = switch the valves + raise the flow; `shadow` = decide + log; `off` = skip (compose sets `live`) |
+| `WP_PUMP_TOPIC` | *(unset)* | zigbee2mqtt topic of the plug feeding the P60 control unit (its power shows the circulation pump); unset = pump unknown, not checked. Compose sets it |
+| `WP_PUMP_STALE_S` | `1800` | an older pump reading counts as unknown (the plug reports on change) |
 
 ### Not active: morning preheat (phase 2)
 

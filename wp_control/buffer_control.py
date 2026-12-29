@@ -10,6 +10,7 @@ relay l2 = the thermal valve "R9" (Watts 22CX 230NC2: opens in 75 s, closes in 3
     NORMAAL     0   0  through the radiators only; the tank is bypassed
     ONTLADEN    0   1  through the radiators, then the radiator return through the tank
     LADEN       1   1  as ONTLADEN, plus straight from the hot supply line through the tank
+    VOORONTLADEN 0  1  as ONTLADEN, in the hours before a cheap block, with a lowered flow target
     (l1 on with l2 off short-circuits the radiators without using the tank: never produced here)
 
 Why it pays (numbers of December 2026): heat-pump heat costs ~EUR 0.06/kWh (price / COP ~4); gas heat for
@@ -22,8 +23,9 @@ tank water, its outlet overshoots the target and it stops itself (1 h lockout). 
 target must therefore be raised (charge_flow)."""
 from datetime import timedelta
 
-NORMAAL, ONTLADEN, LADEN = "NORMAAL", "ONTLADEN", "LADEN"
-MODE_CODE = {NORMAAL: 0, ONTLADEN: 1, LADEN: 2}            # energy.buffer_shadow_mode
+NORMAAL, ONTLADEN, LADEN, VOORONTLADEN = "NORMAAL", "ONTLADEN", "LADEN", "VOORONTLADEN"
+MODE_CODE = {NORMAAL: 0, ONTLADEN: 1, LADEN: 2, VOORONTLADEN: 3}   # energy.buffer_shadow_mode
+THROUGH_TANK = (ONTLADEN, LADEN, VOORONTLADEN)                    # modes with l2 open
 
 DEFAULTS = {
     "window_h": 24,          # price horizon to rank the current quarter in
@@ -31,13 +33,29 @@ DEFAULTS = {
     "exp_q": 16,             # the most expensive 16 quarters count as expensive
     "min_spread": 0.10,      # EUR/kWh between the cheap and the expensive block, else not worth it
     "store_gap": 5.0,        # charge only while the tank middle (T3) is this far below the supply
-    "full_gap": 3.0,         # the tank is full when the return comes within this of the supply
+    "full_gap": 3.0,         # the tank is full when the return comes within this of the supply ...
+    "full_settle_min": 10,   # ... judged only this long after charging starts (l1 open 5 min, water through the
+                             # tank): on 2026-12-29 the first cycle saw warm radiator water and stopped 8 tries
     "room_margin": 0.3,      # no charging when the room is this far below its setpoint
-    "dis_on_gap": 3.0,       # discharge when T3 is this much warmer than the radiator return (T7)
-    "dis_off_gap": 1.5,      # ... and stop below this
+    "t7_offset": 2.3,        # T7 reads this much below the P60 inlet with the valves closed (20-27 Dec)
+    "dis_on_gap": 2.0,       # discharge when the tank top (T6) is this much warmer than the corrected T7
+    "dis_off_gap": 0.5,      # ... and stop below this (the tank then adds nothing to the return)
+    "dis_settle_min": 5,     # after opening l2, give the water this long to flow before judging the gain
+    "dis_gain_min": 0.5,     # stop when the P60 inlet is less than this above the corrected T7
     "min_dwell_min": 30,     # the thermal valve is slow: keep a mode at least this long
     "thermal_open_min": 5,   # open l2 this long before l1 (spec 75 s; 5 min = the next cycle)
     "charge_flow": 42.0,     # flow target while charging (the P60 stops itself on the old target)
+    # Pre-discharge (2026-12-28): use the tank's low leftover heat in the hours before a cheap block, so the
+    # charge starts on a cold tank (better COP) and the house is heated from the tank meanwhile. The flow
+    # target is lowered, so the radiator return comes back colder and can take heat from a ~30-35 °C tank.
+    "pre_h": 3.0,            # start at most this long before the cheap block
+    "pre_on_gap": 1.0,       # start when T6 is this much above the real return: the lowered flow target then
+                             # widens the gap itself (2 K missed the whole window on 2026-12-29 at 1.5 K)
+    "pre_end_min": 60,       # stop this long before it: a P60 that stops locks out for ~60 min
+    "pre_flow_gap": 3.0,     # flow target = tank top minus this ...
+    "flow_min": 28.0,        # ... but not below this
+    "pre_flow_step": 1.0,    # lower the flow target by at most this per cycle (no sudden drop)
+    "pump_min_w": 10.0,      # the P60 circulation pump runs when its control plug draws more than this
 }
 
 
@@ -62,9 +80,14 @@ def price_view(prices, now, cfg=DEFAULTS):
         return None
     lo, hi = win[:cfg["cheap_q"]], win[-cfg["exp_q"]:]
     p = prices[q]
+    slots = sorted((s, v) for s, v in prices.items() if q <= s < end)
+    first_cheap = next((s for s, v in slots if v <= lo[-1]), None)
     return {"now": p, "cheap_max": lo[-1], "exp_min": hi[0],
             "spread": round(sum(hi) / len(hi) - sum(lo) / len(lo), 4),
-            "cheap": p <= lo[-1], "expensive": p >= hi[0]}
+            "cheap": p <= lo[-1], "expensive": p >= hi[0],
+            # minutes from now until the first cheap quarter, and whether an expensive one comes before it
+            "cheap_in_min": None if first_cheap is None else (first_cheap - now).total_seconds() / 60,
+            "exp_before_cheap": first_cheap is not None and any(v >= hi[0] for s, v in slots if s < first_cheap)}
 
 
 def decide(state, now, x, cfg=DEFAULTS):
@@ -74,8 +97,10 @@ def decide(state, now, x, cfg=DEFAULTS):
     x: the inputs, any may be None:
       pv       price_view() result        running  the heat pump is running (bool)
       supply   P60 flow temperature       ret      P60 return temperature
-      t3       tank lower-middle (T3)     t7       radiator return (T7)
+      t3       tank lower-middle (T3)     t7       radiator return before the tank (T7)
+      t6       tank top (T6): where the discharge water leaves the tank, towards the P60
       room     room temperature           sp       room setpoint
+      pump     the P60 circulation pump runs (bool, None = unknown)
     Safety exits (tank full, room too cold, heat pump stopped, no data) leave a mode at once; a price
     change only after min_dwell_min, because each switch of the valves disturbs the flow (thermal valve: 75 s open, 3 min closed)."""
     prev = state.get("mode", NORMAAL)
@@ -92,7 +117,8 @@ def decide(state, now, x, cfg=DEFAULTS):
     if prev == LADEN:
         if not running:
             return NORMAAL, "laden gestopt: warmtepomp draait niet"
-        if supply is not None and ret is not None and ret >= supply - cfg["full_gap"]:
+        charging_settled = since is None or now - since >= timedelta(minutes=cfg["full_settle_min"])
+        if charging_settled and supply is not None and ret is not None and ret >= supply - cfg["full_gap"]:
             return NORMAAL, f"vat vol: retour {ret} binnen {cfg['full_gap']:g} K van aanvoer {supply}"
         if not room_ok:
             return NORMAAL, f"laden gestopt: kamer {room} < {sp} - {cfg['room_margin']:g}"
@@ -100,21 +126,48 @@ def decide(state, now, x, cfg=DEFAULTS):
             return NORMAAL, f"laden klaar: prijs {pv['now']:.3f} niet meer goedkoop"
         return LADEN, "laden loopt"
 
-    if prev == ONTLADEN:
-        if t7 is None or t3 < t7 + cfg["dis_off_gap"]:
-            return NORMAAL, f"vat leeg: T3 {t3} < T7 {t7} + {cfg['dis_off_gap']:g}"
-        if (not pv["expensive"] or not worth) and dwell_ok:
-            return NORMAAL, f"ontladen klaar: prijs {pv['now']:.3f} niet meer duur"
-        return ONTLADEN, "ontladen loopt"
+    # Discharge (2026-12-28): the radiator return enters the tank at the bottom and leaves at the top, so
+    # the P60 inlet then reads ~T6. T7 reads t7_offset low (sensor), so it is corrected first. The old rule
+    # (T3 vs raw T7) stopped after 15 min twice while the tank still raised the P60 inlet by 2.5 K.
+    t7c = None if t7 is None else t7 + cfg["t7_offset"]
+    top = x.get("t6") if x.get("t6") is not None else t3
+    pump = x.get("pump")
+    if prev in (ONTLADEN, VOORONTLADEN):
+        settled = since is not None and now - since >= timedelta(minutes=cfg["dis_settle_min"])
+        if t7c is None or top < t7c + cfg["dis_off_gap"]:
+            return NORMAAL, f"vat leeg: T6 {top} < T7 {t7}+{cfg['t7_offset']:g} + {cfg['dis_off_gap']:g}"
+        if settled and pump is False:
+            return NORMAAL, "pomp P60 staat stil: geen stroming door het vat"
+        if settled and ret is not None and ret < t7c + cfg["dis_gain_min"]:
+            return NORMAAL, (f"vat levert niet meer: P60-retour {ret} < T7 {t7}+{cfg['t7_offset']:g} "
+                             f"+ {cfg['dis_gain_min']:g}")
+        if prev == ONTLADEN:
+            if (not pv["expensive"] or not worth) and dwell_ok:
+                return NORMAAL, f"ontladen klaar: prijs {pv['now']:.3f} niet meer duur"
+            return ONTLADEN, "ontladen loopt"
+        if not room_ok:
+            return NORMAAL, f"voorontladen gestopt: kamer {room} < {sp} - {cfg['room_margin']:g}"
+        cin = pv.get("cheap_in_min")
+        if pv["cheap"] or cin is None or cin < cfg["pre_end_min"]:
+            return NORMAAL, f"voorontladen klaar: goedkoop blok over {cin if cin is None else round(cin)} min"
+        if pv["expensive"]:
+            return ONTLADEN, f"duur {pv['now']:.3f}: voorontladen wordt ontladen"
+        return VOORONTLADEN, "voorontladen loopt"
 
     if not dwell_ok:
         return NORMAAL, "wacht: minimale tijd per stand"
     if pv["cheap"] and worth and running and room_ok and supply is not None and t3 <= supply - cfg["store_gap"]:
         return LADEN, (f"goedkoop {pv['now']:.3f} <= {pv['cheap_max']:.3f}, spreiding {pv['spread']:.3f}, "
                        f"T3 {t3} <= aanvoer {supply} - {cfg['store_gap']:g}")
-    if pv["expensive"] and worth and t7 is not None and t3 >= t7 + cfg["dis_on_gap"]:
+    if pv["expensive"] and worth and t7c is not None and top >= t7c + cfg["dis_on_gap"]:
         return ONTLADEN, (f"duur {pv['now']:.3f} >= {pv['exp_min']:.3f}, spreiding {pv['spread']:.3f}, "
-                          f"T3 {t3} >= T7 {t7} + {cfg['dis_on_gap']:g}")
+                          f"T6 {top} >= T7 {t7}+{cfg['t7_offset']:g} + {cfg['dis_on_gap']:g}")
+    cin = pv.get("cheap_in_min")
+    if (worth and not pv["cheap"] and not pv["expensive"] and cin is not None
+            and cfg["pre_end_min"] <= cin <= cfg["pre_h"] * 60 and not pv.get("exp_before_cheap")
+            and running and room_ok and pump is not False and t7c is not None and top >= t7c + cfg["pre_on_gap"]):
+        return VOORONTLADEN, (f"goedkoop blok over {round(cin)} min, spreiding {pv['spread']:.3f}, "
+                              f"T6 {top} >= T7 {t7}+{cfg['t7_offset']:g} + {cfg['pre_on_gap']:g}")
     return NORMAAL, "geen reden om te laden of te ontladen"
 
 
@@ -122,7 +175,7 @@ def step(state, mode, now):
     """Update state for the chosen mode (since = start of the mode; l2_since = when l2 went on)."""
     if mode != state.get("mode", NORMAAL):
         state["mode"], state["since"] = mode, now
-    if mode in (LADEN, ONTLADEN):
+    if mode in THROUGH_TANK:
         if state.get("l2_since") is None:
             state["l2_since"] = now
     else:
@@ -134,7 +187,7 @@ def valve_targets(state, now, cfg=DEFAULTS):
     """PURE: (l1, l2) for the current state. l2 follows the mode at once; l1 only after l2 has been on
     thermal_open_min, so charging never starts as l1-without-l2 (radiators short-circuited)."""
     mode = state.get("mode", NORMAAL)
-    l2 = 1 if mode in (LADEN, ONTLADEN) else 0
+    l2 = 1 if mode in THROUGH_TANK else 0
     l2_since = state.get("l2_since")
     l1 = 1 if (mode == LADEN and l2_since is not None
                and now - l2_since >= timedelta(minutes=cfg["thermal_open_min"])) else 0
@@ -145,3 +198,14 @@ def charge_flow(planned_flow, cap, cfg=DEFAULTS):
     """The flow target while charging: at least charge_flow, never above the cap."""
     base = planned_flow if planned_flow is not None else 0.0
     return round(min(cap, max(base, cfg["charge_flow"])), 1)
+
+
+def pre_flow(planned_flow, top, last, cfg=DEFAULTS):
+    """PURE: the lowered flow target while pre-discharging: tank top minus pre_flow_gap, not below flow_min,
+    never above the planner's own target, and at most pre_flow_step lower than the last one we sent
+    (a sudden drop below the water temperature stops the P60). last = None on the first cycle."""
+    if planned_flow is None or top is None:
+        return planned_flow
+    target = min(planned_flow, max(cfg["flow_min"], top - cfg["pre_flow_gap"]))
+    start = planned_flow if last is None else min(last, planned_flow)
+    return round(max(target, start - cfg["pre_flow_step"]), 1)
