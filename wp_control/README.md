@@ -215,10 +215,10 @@ itself every ~3 min, so no polling.
 
 `buffer_control.py` decides every cycle whether to charge the tank with heat-pump heat, use it, or leave
 it alone; wp_control logs that as `[BUFFER] [LIVE] ...` (or `[SCHADUW]`) and in `energy.buffer_shadow_mode`
-(0 normal, 1 discharge, 2 charge) and `buffer_shadow_flow_c` (the flow target while charging; the column
-names stay from the shadow week). Live, it publishes both relays to `<valve topic>/set` every cycle (not
-retained, both keys, so a lost message is corrected 5 min later) and raises the flow target sent to the
-P60 to the charge flow -- only ever up, never down.
+(0 normal, 1 discharge, 2 charge, 3 pre-discharge) and `buffer_shadow_flow_c` (the flow target it sets;
+the column names stay from the shadow week). Live, it publishes both relays to `<valve topic>/set` every
+cycle (not retained, both keys, so a lost message is corrected 5 min later), raises the flow target sent
+to the P60 while charging and lowers it while discharging or pre-discharging.
 
 Why shadow alone was not enough: the decision depends on the tank temperature, and in shadow the tank
 never warms, so "tank full" and the whole discharge never show up.
@@ -232,18 +232,30 @@ Why it can pay (December 2026): heat-pump heat costs ~€0.06/kWh, gas heat for 
 (€1.69/m³), and the tank preheats the hot water through its coil. Its loss (~5-7 W/K) goes into an
 unheated bedroom, so it is not wasted in winter.
 
-- **Charge** (l2 first, l1 one cycle = 5 min later; the thermal valve is open after 75 s): the current quarter is among the cheapest 16 of the next 24 h,
+- **Charge** (l2 first, l1 one cycle = 5 min later; the thermal valve is open after 75 s): the current quarter is among the cheapest 16 of the next 24 h
+  (or within €0.01 of them: on 2026-12-30 0.143 vs 0.142 cut a flat night in two),
   the cheap and the expensive block differ by at least €0.10/kWh, the heat pump runs, the room is no more
   than 0.3 K below its setpoint, and the tank middle (T3) is at least 5 K below the supply. Stops when the return comes within 3 K of the supply (tank full; judged only from
   10 min after the start, once l1 is open and the water goes through the tank -- on 2026-12-29 the first
   cycle saw warm radiator water and stopped eight tries), and at once when the heat pump stops or the room
   gets too cold. The flow target is raised to 42 °C (capped): on the cold tank water the P60 otherwise overshoots
   its target and stops itself, as in the charge test of 2026-12-11.
-- **Discharge** (l2 only): the quarter is among the 16 most expensive and the tank top (T6) is at least 2 K
-  above the real radiator return. The return enters the tank at the bottom and leaves at the top, so the
+- **Discharge** (l2 only; reworked 2026-12-30): the price is at least €0.08/kWh above what the tank was
+  charged at (the mean of the 16 cheapest quarters of the last 18 h; without that history, e.g. right after
+  a restart: one of the 16 most expensive quarters with enough spread), the pump runs, the room is at least
+  0.2 K above the planner's comfort floor, and the tank top (T6) is at least 1 K above the real radiator
+  return, measured at the P60 inlet while the valves are closed. The flow target then steps down (1 K per
+  cycle) to T6 - 3 °C, not below 28 °C, so the radiator return comes back colder than the tank and the tank
+  can deliver even at 33-35 °C. Stops when the room reaches its floor margin, an hour before a worthwhile
+  cheap block (the P60 may lock itself out ~60 min after a lowered target), or -- after 30 min -- when the
+  price is no longer high enough. Why: on 2026-12-30 the tank was charged to ~39 °C at night, the old rule
+  (expensive quarter and a €0.10 spread against tomorrow's prices) switched itself off at 13:00 when
+  tomorrow's cheap night turned out dear, and by 17:00 losses and a shower had cooled the top to 34 °C,
+  below the 35 °C return of a 37 °C flow: nothing came back. Now the heat is used as soon as it is worth
+  using, before it is lost, and at a flow low enough to take it. The return enters the tank at the bottom and leaves at the top, so the
   P60 inlet then reads ~T6 (seen 2026-12-28). T7 sits on the return before the tank but reads ~2.3 K low
   against the P60 inlet with the valves closed (mean of 20-27 Dec, sd 0.6), so `t7_offset` corrects it.
-  Stops when T6 is less than 0.5 K above the corrected T7, or -- 5 min after opening -- when the P60 inlet
+  Further stops: when T6 is less than 0.5 K above the corrected T7, or -- 5 min after opening -- when the P60 inlet
   is less than 0.5 K above it (the tank adds nothing measurable any more). The first rule (T3 vs the raw T7)
   stopped after 15 min twice on 2026-12-28. Lesson of that evening: a tank at ~37 °C is barely warmer than a
   loop at 35-37 °C, so each discharge gave only ~1 kWh; it pays only when the tank is clearly hotter.

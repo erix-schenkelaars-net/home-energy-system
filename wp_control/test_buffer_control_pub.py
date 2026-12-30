@@ -93,9 +93,17 @@ class TestDecideEnter(unittest.TestCase):
         mode, _ = bc.decide({}, T0, inputs(bc.price_view(EXP_NOW, T0), t3=30.0, t6=36.0, t7=30.0))
         self.assertEqual(mode, bc.ONTLADEN)
 
-    def test_raw_t7_is_corrected(self):
-        # 3 K above the raw T7 but only 0.7 K above the real return: not worth opening
-        mode, _ = bc.decide({}, T0, inputs(bc.price_view(EXP_NOW, T0), t6=33.0, t7=30.0))
+    def test_entry_measures_the_real_return(self):
+        # since 2026-12-30 the entry compares with the P60 inlet (the real return while the valves are
+        # closed): 33.0 is 2 K above a 31.0 return -> discharge, whatever T7 reads
+        mode, why = bc.decide({}, T0, inputs(bc.price_view(EXP_NOW, T0), t6=33.0, t7=27.0, ret=31.0))
+        self.assertEqual(mode, bc.ONTLADEN, why)
+        mode, _ = bc.decide({}, T0, inputs(bc.price_view(EXP_NOW, T0), t6=31.5, t7=27.0, ret=31.0))
+        self.assertEqual(mode, bc.NORMAAL)                    # 0.5 K: not worth opening
+
+    def test_raw_t7_is_corrected_when_the_return_is_unknown(self):
+        # fallback: 3 K above the raw T7 but only 0.7 K above T7 + 2.3
+        mode, _ = bc.decide({}, T0, inputs(bc.price_view(EXP_NOW, T0), t6=33.0, t7=30.0, ret=None))
         self.assertEqual(mode, bc.NORMAAL)
 
     def test_expensive_but_tank_not_warmer_than_return_stays_normal(self):
@@ -304,3 +312,123 @@ class TestPreFlow(unittest.TestCase):
 
     def test_never_above_the_planner(self):
         self.assertEqual(bc.pre_flow(30.0, 40.0, None), 30.0)
+
+
+# 2026-12-30: charged at ~0.14 all night, 0.25-0.27 in the morning, 0.30-0.32 from 15:00, and tomorrow
+# night only 0.215 -- which pushed the spread below 0.10 after 13:00 and kept the tank shut all evening.
+def dec30(t, now_price=None):
+    out = {}
+    q = datetime(2026, 12, 29, 12, 0)
+    for i in range(4 * 49):
+        s = q + timedelta(minutes=15 * i)
+        h = s.hour + s.minute / 60
+        if s.date() == datetime(2026, 12, 30).date():
+            p = 0.14 if h < 7 else 0.25 if h < 15 else 0.31 if h < 20 else 0.24
+        elif s.date() == datetime(2026, 12, 31).date():
+            p = 0.215 if h < 6 else 0.26
+        else:
+            p = 0.25
+        out[s] = p
+    if now_price is not None:
+        out[bc.quarter(t)] = now_price
+    return bc.price_view(out, t)
+
+
+def dis_inputs(t, **over):
+    x = dict(pv=dec30(t), running=True, supply=37.0, ret=34.9, t3=33.5, t6=34.2, t7=32.8,
+             room=21.8, sp=22.5, floor=19.5, pump=True)
+    x.update(over)
+    return x
+
+
+class TestDischargeByChargePrice(unittest.TestCase):
+    def test_charge_ref_is_last_nights_price(self):
+        self.assertAlmostEqual(dec30(datetime(2026, 12, 30, 9, 2))["charge_ref"], 0.14)
+
+    def test_no_charge_ref_without_history(self):
+        self.assertIsNone(bc.price_view(EXP_NOW, T0)["charge_ref"])
+
+    def test_morning_uses_the_tank_while_it_is_still_warm(self):
+        # 2026-12-30 09:00: 0.25 vs charged at 0.14, T6 37.6, return 35.5
+        t = datetime(2026, 12, 30, 9, 2)
+        mode, why = bc.decide({}, t, dis_inputs(t, t6=37.6, ret=35.5))
+        self.assertEqual(mode, bc.ONTLADEN, why)
+        self.assertIn("laadprijs", why)
+
+    def test_evening_discharges_despite_tomorrows_small_spread(self):
+        # 2026-12-30 19:30: 0.31, T6 33.6, return 31.7 -- the spread had fallen below 0.10
+        t = datetime(2026, 12, 30, 19, 32)
+        pv = dec30(t)
+        self.assertLess(pv["spread"], 0.10)
+        mode, why = bc.decide({}, t, dis_inputs(t, t6=33.6, ret=31.7))
+        self.assertEqual(mode, bc.ONTLADEN, why)
+
+    def test_tank_colder_than_the_return_stays_shut(self):
+        # 2026-12-30 16:30: T6 34.2 below the 34.9 return of a 37.7 flow
+        t = datetime(2026, 12, 30, 16, 32)
+        self.assertEqual(bc.decide({}, t, dis_inputs(t))[0], bc.NORMAAL)
+
+    def test_price_not_far_enough_above_the_charge_price(self):
+        t = datetime(2026, 12, 30, 9, 2)
+        mode, _ = bc.decide({}, t, dis_inputs(t, pv=dec30(t, now_price=0.20), t6=37.6, ret=35.5))
+        self.assertEqual(mode, bc.NORMAAL)
+
+    def test_setpoint_above_the_room_does_not_block_it(self):
+        # the planner pre-heats to 22.5 with the room at 21.6: the floor (19.5) is what counts here
+        t = datetime(2026, 12, 30, 9, 2)
+        mode, why = bc.decide({}, t, dis_inputs(t, t6=37.6, ret=35.5, room=21.6, sp=22.5))
+        self.assertEqual(mode, bc.ONTLADEN, why)
+
+    def test_not_when_the_room_is_at_the_floor(self):
+        t = datetime(2026, 12, 30, 9, 2)
+        mode, _ = bc.decide({}, t, dis_inputs(t, t6=37.6, ret=35.5, room=19.6))
+        self.assertEqual(mode, bc.NORMAAL)
+
+    def test_not_when_the_pump_stands_still(self):
+        t = datetime(2026, 12, 30, 9, 2)
+        mode, _ = bc.decide({}, t, dis_inputs(t, t6=37.6, ret=35.5, pump=False))
+        self.assertEqual(mode, bc.NORMAAL)
+
+    def test_stops_when_the_room_reaches_the_floor(self):
+        t = datetime(2026, 12, 30, 19, 32)
+        st = {"mode": bc.ONTLADEN, "since": t - timedelta(minutes=60)}
+        mode, why = bc.decide(st, t, dis_inputs(t, t6=33.6, t7=30.0, ret=33.4, room=19.6))
+        self.assertEqual(mode, bc.NORMAAL); self.assertIn("comfortgrens", why)
+
+    def test_holds_while_the_price_stays_high(self):
+        t = datetime(2026, 12, 30, 19, 32)
+        st = {"mode": bc.ONTLADEN, "since": t - timedelta(minutes=60)}
+        mode, why = bc.decide(st, t, dis_inputs(t, t6=33.6, t7=30.0, ret=33.4))
+        self.assertEqual(mode, bc.ONTLADEN, why)
+
+    def test_stops_when_the_price_drops_after_the_dwell(self):
+        t = datetime(2026, 12, 30, 19, 32)
+        st = {"mode": bc.ONTLADEN, "since": t - timedelta(minutes=60)}
+        mode, why = bc.decide(st, t, dis_inputs(t, pv=dec30(t, now_price=0.18), t6=33.6, t7=30.0, ret=33.4))
+        self.assertEqual(mode, bc.NORMAAL); self.assertIn("niet meer hoog", why)
+
+    def test_stops_before_a_cheap_block_so_the_p60_can_charge(self):
+        # the P60 may lock itself out for ~60 min after the lowered flow: free it before charging
+        t = datetime(2026, 12, 30, 23, 15)
+        q0, c0 = datetime(2026, 12, 30, 12, 0), datetime(2026, 12, 31, 0, 0)   # cheap 00:00-04:00, else 0.30
+        p = {q0 + timedelta(minutes=15 * i): (0.12 if c0 <= q0 + timedelta(minutes=15 * i) < c0 + timedelta(hours=4)
+                                              else 0.30) for i in range(4 * 40)}
+        pv = bc.price_view(p, t)
+        self.assertLess(pv["cheap_in_min"], 60)
+        st = {"mode": bc.ONTLADEN, "since": t - timedelta(minutes=10)}
+        mode, why = bc.decide(st, t, dis_inputs(t, pv=pv, t6=33.6, t7=30.0, ret=33.4))
+        self.assertEqual(mode, bc.NORMAAL); self.assertIn("goedkoop blok", why)
+
+
+class TestCheapTolerance(unittest.TestCase):
+    # a cheap block of 5 h (20 quarters at 0.18): the 16 cheapest stay 0.18 whatever the current quarter is
+    WIDE = prices(cheap_at=datetime(2026, 12, 28, 3, 15), exp_at=datetime(2026, 12, 28, 17, 0), n=5)
+
+    def test_a_quarter_just_above_the_block_is_cheap(self):
+        # 2026-12-30 00:34: 0.143 vs a 0.142 cheap block stopped a charge in a flat night
+        p = dict(self.WIDE); p[datetime(2026, 12, 28, 3, 0)] = 0.185
+        self.assertTrue(bc.price_view(p, T0)["cheap"])
+
+    def test_a_cent_and_a_half_above_is_not(self):
+        p = dict(self.WIDE); p[datetime(2026, 12, 28, 3, 0)] = 0.196
+        self.assertFalse(bc.price_view(p, T0)["cheap"])

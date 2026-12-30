@@ -1830,14 +1830,15 @@ def valve_payload(cfg, l1, l2):
                        cfg["valve_return_key"]: "ON" if l2 else "OFF"})
 
 
-def buffer_cycle(cfg, now, room, sp, running, planned_flow, flow_cap, prices, live=False):
+def buffer_cycle(cfg, now, room, sp, running, planned_flow, flow_cap, prices, live=False, floor=None):
     """Decide the buffer mode for this cycle and log it. Shadow: the valves are NOT switched. Live: the
     relays get the targets every cycle (not retained, a command) and the caller applies the returned flow
     target. Writes energy.buffer_shadow_mode (0 normal, 1 discharge, 2 charge, 3 pre-discharge), the flow
     target while charging or pre-discharging (buffer_shadow_flow_c; in live mode what was commanded) and
     the P60 pump plug power (wp_pump_power_w).
+    floor = the planner's comfort floor now (discharging may let the room drift down to it).
     Returns (mode, flow): flow = the charge flow while charging (only ever raises), the lowered flow while
-    pre-discharging (only ever lowers), else None. Best effort: an error is logged, never raised, and then
+    discharging or pre-discharging (only ever lowers), else None. Best effort: an error is logged, never raised, and then
     returns (NORMAAL, None) -- the flow is left alone."""
     try:
         supply, ret = live_supply_return(now)
@@ -1845,22 +1846,23 @@ def buffer_cycle(cfg, now, room, sp, running, planned_flow, flow_cap, prices, li
         pv = bc.price_view(prices, now)
         pump_w, pump = pump_state(cfg, now)
         x = dict(pv=pv, running=running, supply=supply, ret=ret, t3=tank["t3"], t6=tank["t6"], t7=tank["t7"],
-                 room=room, sp=sp, pump=pump)
+                 room=room, sp=sp, pump=pump, floor=floor)
         mode, why = bc.decide(_buf_state, now, x)
-        if mode != bc.VOORONTLADEN:
+        if mode not in (bc.ONTLADEN, bc.VOORONTLADEN):
             _buf_state["pre_flow"] = None
         bc.step(_buf_state, mode, now)
         l1, l2 = bc.valve_targets(_buf_state, now)
         if mode == bc.LADEN:
             flow = bc.charge_flow(planned_flow, flow_cap)
-        elif mode == bc.VOORONTLADEN:
+        elif mode in (bc.ONTLADEN, bc.VOORONTLADEN):
             top = tank["t6"] if tank["t6"] is not None else tank["t3"]
             flow = bc.pre_flow(planned_flow, top, _buf_state.get("pre_flow"))
             _buf_state["pre_flow"] = flow
         else:
             flow = None
         ptxt = "geen prijzen" if pv is None else (f"prijs {pv['now']:.3f} (goedkoop<={pv['cheap_max']:.3f}, "
-                                                    f"duur>={pv['exp_min']:.3f}, spreiding {pv['spread']:.3f})")
+                                                    f"duur>={pv['exp_min']:.3f}, spreiding {pv['spread']:.3f}, "
+                                                    f"laadprijs {pv['charge_ref'] if pv.get('charge_ref') is not None else '?'})")
         with _valve_lock:
             is_l1, is_l2 = _valve_cache["chg"], _valve_cache["ret"]
         dbg("BUFFER", (f"[LIVE] {mode} — {why} | L1={l1} L2={l2} (nu L1={is_l1} L2={is_l2})" if live else
@@ -2438,14 +2440,17 @@ def main():
         if cfg["buffer"] in ("shadow", "live"):
             # before command_wp: in live mode charging raises the flow target sent this very cycle
             today = now.date()
-            prices = {**read_day_prices(cfg, today), **read_day_prices(cfg, today + timedelta(days=1))}
+            # yesterday too: the charge price of the last 18 h (what the heat in the tank cost)
+            prices = {**read_day_prices(cfg, today - timedelta(days=1)), **read_day_prices(cfg, today),
+                      **read_day_prices(cfg, today + timedelta(days=1))}
             bmode, bflow = buffer_cycle(cfg, now, room, sp, planned["running"] if planned is not None else running,
                                         flow if heat else None, (planned or {}).get("flow_cap", cfg["flow_cap"]),
-                                        prices, live=cfg["buffer"] == "live")
+                                        prices, live=cfg["buffer"] == "live",
+                                        floor=(planned or {}).get("tmin_now"))
             if cfg["buffer"] == "live" and heat:
                 flow0 = flow
                 flow = buffer_flow(flow, bflow) if bmode == bc.LADEN else \
-                    (min(flow, bflow) if bmode == bc.VOORONTLADEN and bflow is not None else flow)
+                    (min(flow, bflow) if bmode in (bc.ONTLADEN, bc.VOORONTLADEN) and bflow is not None else flow)
                 if flow != flow0:
                     dbg("BUFFER", f"[LIVE] {bmode.lower()}: aanvoer {flow0} -> {flow}°C")
                     heat_state["flow"] = flow

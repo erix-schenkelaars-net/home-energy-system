@@ -2205,6 +2205,22 @@ class TestBufferCycle(unittest.TestCase):
         payload = json.loads(wp.mqtt_publish.single.call_args.kwargs["payload"])
         self.assertEqual(payload, {"state_l1": "OFF", "state_l2": "OFF"})
 
+    def test_discharge_lowers_the_flow_stepwise(self):
+        # charged at 0.14 in the last 18 h, 0.30 now, tank top 36 vs a 31 return: discharge, and the flow
+        # target steps down from the planner's 36 towards the tank top minus 3
+        q = datetime(2026, 12, 27, 10, 0)
+        prices = {q + timedelta(minutes=15 * i): (0.14 if 52 <= i < 68 else 0.30) for i in range(4 * 48)}
+        self.cur.fetchone.return_value = (self.now - timedelta(minutes=2), 33.0, 30.0, 36.0, 30.0)
+        wp._pump_cache.update(w=48.0, ts=self.now - timedelta(minutes=1))
+        mode, flow = wp.buffer_cycle(wp.build_cfg(), self.now, 21.0, 22.5, True, 36.0, 45.0, prices,
+                                     live=True, floor=19.5)
+        self.assertEqual((mode, flow), ("ONTLADEN", 35.0))
+        payload = json.loads(wp.mqtt_publish.single.call_args.kwargs["payload"])
+        self.assertEqual(payload, {"state_l1": "OFF", "state_l2": "ON"})
+        _, flow2 = wp.buffer_cycle(wp.build_cfg(), self.now + timedelta(minutes=5), 21.0, 22.5, True, 36.0,
+                                   45.0, prices, live=True, floor=19.5)
+        self.assertEqual(flow2, 34.0)
+
     def test_error_returns_none(self):
         with patch.object(wp, "read_tank", side_effect=RuntimeError("x")):
             self.assertEqual(wp.buffer_cycle(wp.build_cfg(), self.now, 21.0, 21.0, True, 35.0, 45.0,
